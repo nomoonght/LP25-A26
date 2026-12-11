@@ -10,7 +10,6 @@
 int main(int argc , char *argv[])
 {
 	int sock;
-	int n;
 	struct sockaddr_in adresse_server;
 	char buff[MSG_LEN];
 	
