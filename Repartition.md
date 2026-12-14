@@ -1,7 +1,5 @@
 # Répartition
----
 # NB : Créez votre propre branche pour vos commit. (évitez la branche main si vous faites un truc particulier)
----
 # Imposé :
 * UI + animation + `ncurses` [Présentation page 30-36](https://moodle.utbm.fr/pluginfile.php/354694/mod_resource/content/1/Presentation_Projet_LP25.pdf#page=22)
     - Solhan
