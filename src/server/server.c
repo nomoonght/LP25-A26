@@ -1,87 +1,308 @@
-#include<stdio.h>
-#include<string.h>		//strlen
-#include<sys/socket.h>	//socket
-#include<arpa/inet.h>	//inet_addr
-#include<unistd.h>		//write
-#define MSG_LEN 1024
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#define SERVER_PORT 8888
+#define MESSAGE_LEN 1024
+#define FILE_NAME_LEN 255
+/* A choisir : conserver la meme taille de bloc que le client. */
+#define BLOCK_SIZE 4096
 
-int main(int argc , char *argv[])
+static int send_all(int sock, const void *buffer, size_t length)
 {
-	int socket_desc , client_sock ;
-	struct sockaddr_in server , client;
-	
-	char buff[MSG_LEN];
-	
-	//Create socket
-	socket_desc = socket(AF_INET , SOCK_STREAM , 0);	//AF_INET IPv4, SOCK_STREAM TCP
-	if (socket_desc == -1)
-		{
-			printf("Could not create socket");
-	}
-	puts("Socket created");
-	
-	
-	
-	//Prepare the sockaddr_in structure
-	memset(&server, 0, sizeof(server));
-	server.sin_family = AF_INET;
-	server.sin_addr.s_addr = htonl(INADDR_ANY);
-		//adresse_server.sin_addr.s_addr = inet_addr("127.0.0.1");
-		//inet_aton("127.0.0.1", &adresse_server.sin_addr);
-	server.sin_port = htons( 8888 );
-	
-	//Bind
-	if( bind(socket_desc,(struct sockaddr *)&server , sizeof(server)) < 0)
-		{
-		//print the error message
-		perror("bind failed. Error");
-		return 1;
-	}
-	puts("bind done");
-	
-	//Listen
-	listen(socket_desc , 3);
-	
-	//Accept and incoming connection 	
-	puts("Waiting for incoming connections...");
-	socklen_t len = sizeof(client);
-	
-	
-	//accept connection from an incoming client
-	client_sock = accept(socket_desc, (struct sockaddr *)&client, &len);
-	
-	if (client_sock < 0)
-		{
-		perror("accept failed");
-		return 1;
-	}
-	puts("Connection accepted");
-	
-	
-	
+	const unsigned char *data = buffer;
+	size_t sent = 0;
 
-	while (1) 
+	while (sent < length) {
+		ssize_t result = send(sock, data + sent, length - sent, MSG_NOSIGNAL);
+
+		if (result < 0 && errno == EINTR) {
+			continue;
+		}
+		if (result <= 0) {
+			return -1;
+		}
+		sent += (size_t)result;
+	}
+	return 0;
+}
+
+static int receive_all(int sock, void *buffer, size_t length)
+{
+	unsigned char *data = buffer;
+	size_t received = 0;
+
+	while (received < length) {
+		ssize_t result = recv(sock, data + received, length - received, 0);
+
+		if (result < 0 && errno == EINTR) {
+			continue;
+		}
+		if (result <= 0) {
+			return -1;
+		}
+		received += (size_t)result;
+	}
+	return 0;
+}
+
+static int receive_line(int sock, char *line, size_t capacity)
+{
+	size_t length = 0;
+
+	while (length + 1 < capacity) {
+		char character;
+
+		if (receive_all(sock, &character, 1) < 0) {
+			return -1;
+		}
+		if (character == '\n') {
+			line[length] = '\0';
+			return 0;
+		}
+		line[length++] = character;
+	}
+	errno = EMSGSIZE;
+	return -1;
+}
+
+static int valid_file_name(const char *file_name)
+{
+	size_t length = strlen(file_name);
+
+	if (length == 0 || length > FILE_NAME_LEN ||
+	    strcmp(file_name, ".") == 0 || strcmp(file_name, "..") == 0) {
+		return 0;
+	}
+	for (size_t i = 0; i < length; ++i) {
+		unsigned char character = (unsigned char)file_name[i];
+
+		if (character <= 0x20 || character == 0x7f ||
+		    character == '/' || character == '\\') {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int write_all(int file_descriptor, const void *buffer, size_t length)
+{
+	const unsigned char *data = buffer;
+	size_t written = 0;
+
+	while (written < length) {
+		ssize_t result = write(file_descriptor, data + written, length - written);
+
+		if (result < 0 && errno == EINTR) {
+			continue;
+		}
+		if (result <= 0) {
+			return -1;
+		}
+		written += (size_t)result;
+	}
+	return 0;
+}
+
+static int parse_put_command(const char *line, uint64_t *file_size,
+			     char *file_name)
+{
+	char size_text[32];
+	char *end;
+	int consumed = 0;
+	unsigned long long parsed_size;
+
+	if (sscanf(line, "PUT %31s %255s%n", size_text, file_name, &consumed) != 2 ||
+	    line[consumed] != '\0' || !valid_file_name(file_name)) {
+		return -1;
+	}
+	for (size_t i = 0; size_text[i] != '\0'; ++i) {
+		if (!isdigit((unsigned char)size_text[i])) {
+			return -1;
+		}
+	}
+	errno = 0;
+	parsed_size = strtoull(size_text, &end, 10);
+	if (errno == ERANGE || *end != '\0') {
+		return -1;
+	}
+	*file_size = (uint64_t)parsed_size;
+	return 0;
+}
+
+static int receive_file(int sock, const char *file_name, uint64_t file_size)
+{
+	int file_descriptor;
+	uint64_t received_total = 0;
+	const char ready_response[] = "150 Ready\n";
+
+	/* A choisir : destination serveur (le repertoire courant est provisoire). */
+	/* A choisir : politique de collision (le refus d'ecraser est provisoire). */
+	file_descriptor = open(file_name, O_WRONLY | O_CREAT | O_EXCL, 0666);
+	if (file_descriptor < 0) {
+		const char error_response[] = "550 Fichier existant ou inaccessible\n";
+
+		if (send_all(sock, error_response, sizeof(error_response) - 1) < 0) {
+			perror("Envoi du refus impossible");
+			return -1;
+		}
+		return 0;
+	}
+
+	if (send_all(sock, ready_response, sizeof(ready_response) - 1) < 0) {
+		perror("Envoi de la confirmation impossible");
+		close(file_descriptor);
+		unlink(file_name);
+		return -1;
+	}
+
+	while (1) {
+		uint32_t network_length;
+		uint32_t block_length;
+		unsigned char buffer[BLOCK_SIZE];
+
+		if (receive_all(sock, &network_length, sizeof(network_length)) < 0) {
+			perror("Reception de la taille du bloc impossible");
+			close(file_descriptor);
+			unlink(file_name);
+			return -1;
+		}
+		block_length = ntohl(network_length);
+		if (block_length == 0) {
+			break;
+		}
+		if (block_length > BLOCK_SIZE ||
+		    (uint64_t)block_length > file_size - received_total) {
+			const char error_response[] = "550 Bloc invalide\n";
+
+			send_all(sock, error_response, sizeof(error_response) - 1);
+			close(file_descriptor);
+			unlink(file_name);
+			return -1;
+		}
+		if (receive_all(sock, buffer, block_length) < 0 ||
+		    write_all(file_descriptor, buffer, block_length) < 0) {
+			perror("Reception ou ecriture du bloc impossible");
+			close(file_descriptor);
+			unlink(file_name);
+			return -1;
+		}
+		received_total += block_length;
+	}
+
+	if (received_total != file_size) {
+		const char error_response[] = "550 Taille du fichier incoherente\n";
+
+		send_all(sock, error_response, sizeof(error_response) - 1);
+		close(file_descriptor);
+		unlink(file_name);
+		return -1;
+	}
+	if (close(file_descriptor) < 0) {
+		const char error_response[] = "550 Ecriture du fichier impossible\n";
+
+		perror("Fermeture du fichier impossible");
+		send_all(sock, error_response, sizeof(error_response) - 1);
+		unlink(file_name);
+		return -1;
+	}
+
 	{
-		// Cleaning memory
-		memset(buff, 0, MSG_LEN);
-		
-		// Receiving message
-		if (recv(client_sock, buff, MSG_LEN, 0) <= 0) {
-			puts("Client disconnected");
+		const char complete_response[] = "226 Transfer complete\n";
+
+		if (send_all(sock, complete_response, sizeof(complete_response) - 1) < 0) {
+			perror("Envoi du resultat impossible");
+			return -1;
+		}
+	}
+	printf("Fichier recu: %s (%" PRIu64 " octets)\n", file_name,
+	       received_total);
+	return 0;
+}
+
+int main(void)
+{
+	int server_socket;
+	int client_socket;
+	int reuse_address = 1;
+	struct sockaddr_in server_address;
+	struct sockaddr_in client_address;
+	socklen_t client_address_length = sizeof(client_address);
+	char command[MESSAGE_LEN];
+
+	server_socket = socket(AF_INET, SOCK_STREAM, 0);
+	if (server_socket < 0) {
+		perror("Creation du socket impossible");
+		return 1;
+	}
+	if (setsockopt(server_socket, SOL_SOCKET, SO_REUSEADDR, &reuse_address,
+		       sizeof(reuse_address)) < 0) {
+		perror("Configuration du socket impossible");
+		close(server_socket);
+		return 1;
+	}
+
+	memset(&server_address, 0, sizeof(server_address));
+	server_address.sin_family = AF_INET;
+	server_address.sin_addr.s_addr = htonl(INADDR_ANY);
+	server_address.sin_port = htons(SERVER_PORT);
+
+	if (bind(server_socket, (struct sockaddr *)&server_address,
+		 sizeof(server_address)) < 0) {
+		perror("bind impossible");
+		close(server_socket);
+		return 1;
+	}
+	if (listen(server_socket, 3) < 0) {
+		perror("listen impossible");
+		close(server_socket);
+		return 1;
+	}
+	printf("Serveur en attente sur le port %d...\n", SERVER_PORT);
+
+	client_socket = accept(server_socket, (struct sockaddr *)&client_address,
+			       &client_address_length);
+	if (client_socket < 0) {
+		perror("accept impossible");
+		close(server_socket);
+		return 1;
+	}
+	puts("Client connecte.");
+
+	while (receive_line(client_socket, command, sizeof(command)) == 0) {
+		uint64_t file_size;
+		char file_name[FILE_NAME_LEN + 1];
+
+		if (strcmp(command, "QUIT") == 0) {
+			const char goodbye[] = "221 Goodbye\n";
+
+			send_all(client_socket, goodbye, sizeof(goodbye) - 1);
 			break;
 		}
-		printf("Received: %s", buff);
-		// Sending message (ECHO)
-		if (send(client_sock, buff, strlen(buff), 0) <= 0) {
+		if (parse_put_command(command, &file_size, file_name) < 0) {
+			const char error_response[] = "500 Commande invalide\n";
+
+			if (send_all(client_socket, error_response,
+				     sizeof(error_response) - 1) < 0) {
+				break;
+			}
+			continue;
+		}
+		if (receive_file(client_socket, file_name, file_size) < 0) {
 			break;
 		}
-		printf("Server reply:!\n");
-	}	
-	
-	
-			
-close(socket_desc);
-	
+	}
+
+	close(client_socket);
+	close(server_socket);
 	return 0;
 }

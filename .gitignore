@@ -1,4 +1,10 @@
+# Fichiers de compilations. Ne sert qu'aux tests donc pas besoin de les upload
 *.o
 */*.o
-bin/*
+bin/
+
+# Temporaire : sert aux tests sans avoir besoin de tout supprimer à chaque fois
+tests/
 _*
+.*
+!.gitignore
