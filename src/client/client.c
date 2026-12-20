@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "../../include/ui.h"
 
 #define SERVER_PORT 8888
 #define MESSAGE_LEN 1024
