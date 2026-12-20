@@ -1,0 +1,233 @@
+#include "../../include/ui.h"
+/* Code basé sur la documentation de ncurses notament https://invisible-island.net/ncurses/ncurses-intro.html */
+static void finish(int sig);
+
+
+BoxSize ui_init(){
+    (void) signal(SIGINT, finish);      /* arrange interrupts to terminate */
+    (void) initscr();      /* initialize the curses library */
+    keypad(stdscr, TRUE);  /* enable keyboard mapping */
+    (void) nonl();         /* tell curses not to do NL->CR/NL on output */
+    (void) cbreak();       /* take input chars one at a time, no wait for \n */
+    (void) echo();         /* echo input - in color */
+    BoxSize default_box;
+    getmaxyx(stdscr, default_box.lines, default_box.columns);
+    if (default_box.lines < 24 || default_box.columns < 80) {
+        endwin();
+        fprintf(stderr, "Terminal trop petit : %d lignes x %d colonnes "
+                        "(minimum 24 x 80).\n",
+                default_box.lines, default_box.columns);
+        exit(EXIT_FAILURE);
+    }
+    return default_box;
+}
+
+
+void ui_without_colors(){
+    printw("Your terminal does not support color");
+    /*Interface sans couleur à faire*/
+}
+
+//Parceque HEX > rgb :3
+//Pas de vérification de la validité de HEX, les couleurs étants hardcodés
+color HEX_to_RGB(char HEX[6]) {
+    color c = {0, 0, 0};
+    sscanf(HEX, "%2x%2x%2x", &c.R, &c.G, &c.B);
+    return c;
+}
+void new_color(int index, color c, int BG){
+    init_color(index, c.R*1000/255, c.G*1000/255, c.B*1000/255);
+    init_pair(index, index, BG);
+
+}
+
+//gere l'affichage d'un chemin dans une fenetre ncurses, en tronquant le chemin si il est trop long pour la fenetre
+int ui_print_path(WINDOW *win, int y, int x, const char *path){
+    wattron(win, COLOR_PAIR(11) | A_BOLD);
+    if (win == NULL || path == NULL)
+        return ERR;
+
+    int rows, cols;
+    getmaxyx(win, rows, cols);
+
+    /* Garde une colonne pour la bordure droite. */
+    if (y < 0 || y >= rows || x < 0 || x >= cols - 1)
+        return ERR;
+
+    int available = cols - x - 1;
+    size_t path_len = strlen(path);
+
+    if (path_len <= (size_t)available)
+        return mvwaddnstr(win, y, x, path, (int)path_len);
+
+    if (available <= 3)
+        return mvwaddnstr(win, y, x, "...", available);
+
+    size_t suffix_limit = (size_t)available - 3;
+    const char *suffix = NULL;
+
+    for (const char *p = path; *p != '\0'; ++p) {
+        if ((*p == '/' || *p == '\\') && strlen(p) <= suffix_limit) {
+            suffix = p;
+            break;
+        }
+    }
+    wattroff(win, COLOR_PAIR(11) | A_BOLD);
+
+    if (mvwaddnstr(win, y, x, "...", 3) == ERR)
+        return ERR;
+
+    if (suffix == NULL)
+        return OK; /* Aucun nom entier ne tient après les points. */
+
+    return mvwaddnstr(win, y, x + 3, suffix, (int)strlen(suffix));
+}
+
+void print_controls_bellow_in(WINDOW *top_win, WINDOW *default_win) {
+    wattron(default_win, COLOR_PAIR(12) | A_BOLD);
+    //on se déplace en dessous des boites
+
+    int Line=getmaxy(top_win)+1;
+    mvwprintw(default_win, Line-1, 1, "Commandes :");
+    //codes unicode pour les flèches : \u2190 \u2191 \u2192 \u2193
+    int col=1;
+    mvwprintw(default_win, Line, col, "[\u2191 / \u2193] : Naviguer |");
+    col+=20+2;
+    if (col/getmaxx(default_win)>=1){Line+=1; col=1;};
+    mvwprintw(default_win, Line, col, "[\u21b2] : Sélectionner un fichier/dossier |");
+    col+=39+2;
+    if (col/getmaxx(default_win)>=1){Line+=1; col=1;};
+    mvwprintw(default_win, Line, col, "q : Quitter");
+    
+    wattroff(default_win, COLOR_PAIR(12) | A_BOLD);
+
+}
+
+void print_cwd(WINDOW *win, int page, int par_page, struct dirent **liste, int total) {
+    int debut = page * par_page;
+    int fin = debut + par_page;
+    if (fin > total) fin = total;
+
+    mvwprintw(win, 2, 1, "Page %d (éléments %d à %d sur %d)", page + 1, debut + 1, fin, total); //moin de 80char pas besoin de verif de tailles
+    struct stat st;
+    for (int i = debut; i < fin; i++) {
+        stat(liste[i]->d_name, &st);
+        switch (st.st_mode & S_IFMT) {
+            case S_IFDIR:
+                mvwprintw(win, i - debut + 3, 1, "[D]");
+                break;
+            case S_IFREG:
+                mvwprintw(win, i - debut + 3, 1, "[F]");
+                break;
+            case S_IFLNK:
+                mvwprintw(win, i - debut + 3, 1, "[L]");
+                break;
+            default:
+                mvwprintw(win, i - debut + 3, 1, "[?]");
+                break;
+        }
+        mvwprintw(win, i - debut + 3, 5, "%s", liste[i]->d_name);
+    }
+}
+
+void ui_with_colors(WINDOW *DefaultBox, WINDOW *LeftBox, WINDOW *RightBox, const char *path_local){
+    start_color();
+    //0...7 déja pris par les couleurs de base (pas belles), on commence à 8
+    new_color(8, HEX_to_RGB("FF0000"), COLOR_BLACK); //Red
+    new_color(9, HEX_to_RGB("00FFFF"), COLOR_BLACK); //Cyan
+    new_color(10, HEX_to_RGB("FF00FF"), COLOR_BLACK); //Violet
+    new_color(11, HEX_to_RGB("676767"), COLOR_BLACK); //grey
+    new_color(12, HEX_to_RGB("FFFF00"), COLOR_BLACK); //Yellow
+     /*---*/
+        
+     if (DefaultBox != NULL && LeftBox != NULL && RightBox != NULL) {
+        wattron(DefaultBox, COLOR_PAIR(8) | A_BOLD);
+        wborder(DefaultBox, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
+        wattroff(DefaultBox, COLOR_PAIR(8) | A_BOLD);
+
+        wattron(LeftBox, COLOR_PAIR(9) | A_BOLD);
+        struct dirent **liste;
+        // Lit tout le dossier "." et trie par ordre alphabétique
+        int total = scandir(".", &liste, NULL, alphasort);
+        if (total < 0) {
+            perror("scandir");
+            exit(EXIT_FAILURE);
+        }
+        print_cwd(LeftBox, 0, getmaxy(LeftBox) - 3, liste, total);
+
+        // Libération de la mémoire à la fin du programme
+        for (int i = 0; i < total; i++) {
+            free(liste[i]);
+        }
+        free(liste);
+
+        wborder(LeftBox, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
+        wattroff(LeftBox, COLOR_PAIR(9) | A_BOLD);
+
+        wattron(RightBox, COLOR_PAIR(10) | A_BOLD);
+        wborder(RightBox, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
+        wattroff(RightBox, COLOR_PAIR(10) | A_BOLD);
+        
+        print_controls_bellow_in(LeftBox, DefaultBox);
+        
+    }
+    else {
+        fprintf(stderr, "Erreur : Fenetre(s) NULL\n");
+        exit(EXIT_FAILURE);
+    }
+
+        
+    /*---*/
+
+}
+int main(int argc, char *argv[])
+{
+    setlocale(LC_ALL, "");
+    BoxSize default_box = ui_init();
+    WINDOW *win_default = stdscr; //pour la lisibilité
+
+    WINDOW *win_local = newwin(2*default_box.lines/3, default_box.columns/2 - 1 , 0, 0);
+
+    char local_cwd[4096]; //récupere le current working directory et le prepare
+    if (getcwd(local_cwd, sizeof(local_cwd)) == NULL) {
+        fprintf(stderr, "Erreur lors de la récupération du répertoire courant : %s\n", strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+    else {
+        ui_print_path(win_local, 1, 1, local_cwd);
+    }
+
+    WINDOW *win_server = newwin(2*default_box.lines/3, default_box.columns/2 - 1 , 0, default_box.columns/2 + 1);
+    /*---*/
+    if (has_colors()){
+        ui_with_colors(win_default, win_local, win_server, local_cwd);
+    }
+    else{
+        ui_without_colors();
+    }
+
+    /*for (;;)
+    {
+        int c = getch();      //refresh, accept single keystroke of input 
+        attrset(COLOR_PAIR(num % 8));
+        num++;
+
+        //process the command keystroke
+    }*/
+
+    refresh();
+    wrefresh(win_local);
+    wrefresh(win_server);
+    getch(); /* pause */
+    finish(0);               /* we are done */
+
+}
+
+static void finish(int sig)
+{
+    endwin();
+
+    /* do your non-curses wrapup here */
+
+    exit(0);
+}
