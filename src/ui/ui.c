@@ -1,3 +1,6 @@
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
 #include "../../include/ui.h"
 /* Code basé sur la documentation de ncurses notament https://invisible-island.net/ncurses/ncurses-intro.html */
 static void finish(int sig);
@@ -37,7 +40,7 @@ void new_color(int index, color c, int BG){
 
 //gere l'affichage d'un chemin dans une fenetre ncurses, en tronquant le chemin si il est trop long pour la fenetre
 int ui_print_path(WINDOW *win, int y, int x, const char *path){
-    wattron(win, COLOR_PAIR(11) | A_BOLD);
+    
     if (win == NULL || path == NULL)
         return ERR;
 
@@ -66,7 +69,7 @@ int ui_print_path(WINDOW *win, int y, int x, const char *path){
             break;
         }
     }
-    wattroff(win, COLOR_PAIR(11) | A_BOLD);
+    
 
     if (mvwaddnstr(win, y, x, "...", 3) == ERR)
         return ERR;
@@ -77,25 +80,76 @@ int ui_print_path(WINDOW *win, int y, int x, const char *path){
     return mvwaddnstr(win, y, x + 3, suffix, (int)strlen(suffix));
 }
 
+
+int next_commande(WINDOW *default_win,const char *chaine, int *col, int *Line){
+    if (default_win == NULL || chaine == NULL || col == NULL || Line == NULL ||
+        *col < 0 || *Line < 0)
+        return ERR;
+
+    mbstate_t etat = {0};
+    const char *p = chaine;
+    int largeur = 0;
+
+    while (*p != '\0') {
+        wchar_t caractere;
+        size_t octets = mbrtowc(&caractere, p, MB_CUR_MAX, &etat);
+
+        if (octets == (size_t)-1 || octets == (size_t)-2)
+            return ERR; /* Séquence multioctet invalide ou incomplète. */
+
+        int colonnes = wcwidth(caractere);
+        if (colonnes < 0)
+            return ERR;
+
+        largeur += colonnes;
+        p += octets;
+    }
+
+    int largeur_fenetre = getmaxx(default_win) - 1;
+    if (largeur_fenetre <= 1 || largeur > largeur_fenetre - 1)
+        return ERR;
+
+    if (*col + largeur >= largeur_fenetre) {
+        *Line += 2;
+        *col = 1;
+    }
+
+    if (*Line >= getmaxy(default_win) - 1)
+        return ERR;
+
+    if (mvwprintw(default_win, *Line, *col, "%s", chaine) == ERR)
+        return ERR;
+
+    *col += largeur;
+    return largeur;
+}
 void print_controls_bellow_in(WINDOW *top_win, WINDOW *default_win) {
-    wattron(default_win, COLOR_PAIR(12) | A_BOLD);
+    wattron(default_win, COLOR_PAIR(12));
     //on se déplace en dessous des boites
 
     int Line=getmaxy(top_win)+1;
     mvwprintw(default_win, Line-1, 1, "Commandes :");
     //codes unicode pour les flèches : \u2190 \u2191 \u2192 \u2193
     int col=1;
-    mvwprintw(default_win, Line, col, "[\u2191 / \u2193] : Naviguer |");
-    col+=20+2;
-    if (col/getmaxx(default_win)>=1){Line+=1; col=1;};
-    mvwprintw(default_win, Line, col, "[\u21b2] : Sélectionner un fichier/dossier |");
-    col+=39+2;
-    if (col/getmaxx(default_win)>=1){Line+=1; col=1;};
-    mvwprintw(default_win, Line, col, "^X : Quitter");
-    
-    wattroff(default_win, COLOR_PAIR(12) | A_BOLD);
+    if  (next_commande(default_win,"[ "symb_UARROW" / "symb_DARROW" ] : Naviguer    |    ",&col,&Line) == ERR
+        || next_commande(default_win, "[ "symb_ENTER" ] : Ouvrir    |    ",&col, &Line) == ERR
+        || next_commande(default_win, "[ "symb_SPACE" ] : Choisir    |    ",&col, &Line) == ERR
+        || next_commande(default_win, "[ "symb_TAB" ] : Changer de joueur    |    ",&col, &Line)  == ERR
+        || next_commande(default_win, "[ U ] : Envoyer ()    |    ",&col, &Line)  == ERR
+        || next_commande(default_win, "[ Z ] : Envoyer (compressé)    |    ",&col, &Line)  == ERR
+        || next_commande(default_win, "[ D ] : Télécharger    |    ",&col, &Line)  == ERR
+        || next_commande(default_win, "[ R ou "symb_DEL"  ] : Supprimer    |    ",&col, &Line)  == ERR
+        || next_commande(default_win, "[ ^X ] : Quitter",&col, &Line) == ERR
+        )
+    {
+        wattroff(default_win, COLOR_PAIR(12));
+        return;
+    }
+
+    wattroff(default_win, COLOR_PAIR(12));
 
 }
+
 
 void print_cwd(WINDOW *win, int page, int par_page, struct dirent **liste, int total) {
     int debut = page * par_page;
@@ -140,14 +194,15 @@ void init_colors(){ //hardcodé
 
 void LoginUI(WINDOW *DefaultBox, int port){
     
+    char local_cwd[4096]; //récupere le current working directory et le prepare
+        if (getcwd(local_cwd, sizeof(local_cwd)) == NULL) {
+            fprintf(stderr, "Erreur lors de la récupération du répertoire courant : %s\n", strerror(errno));
+            exit(EXIT_FAILURE);
+        }
     if (has_colors()) {
         /*---*/
         if (DefaultBox != NULL) {
-            char local_cwd[4096]; //récupere le current working directory et le prepare
-            if (getcwd(local_cwd, sizeof(local_cwd)) == NULL) {
-                fprintf(stderr, "Erreur lors de la récupération du répertoire courant : %s\n", strerror(errno));
-                exit(EXIT_FAILURE);
-            }
+            
             wborder(DefaultBox, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
             mvwprintw(DefaultBox, 0,getmaxx(DefaultBox)/2-25/2,"UTBM A2026  |  CRÉDIT 03");
             wattron(DefaultBox, COLOR_PAIR(12) | A_BOLD);
@@ -159,13 +214,15 @@ void LoginUI(WINDOW *DefaultBox, int port){
             wattroff(DefaultBox, COLOR_PAIR(10) | A_BOLD);
 
             wattron(DefaultBox, COLOR_PAIR(9) | A_BOLD);
+            /* tout est a saisir par l'utilisateur ici */
             mvwprintw(DefaultBox,getmaxy(DefaultBox)/2-1,getmaxx(DefaultBox)/2-25/2+1,"SERVEUR       : XX:XXX:X:XX:%d",port);
-            mvwprintw(DefaultBox,getmaxy(DefaultBox)/2,getmaxx(DefaultBox)/2-25/2+1,"SOURCE        : %s",local_cwd); //TODO vérifié pour ne pas dépasser du cadre
+            mvwprintw(DefaultBox,getmaxy(DefaultBox)/2,getmaxx(DefaultBox)/2-25/2+1,"SOURCE        : "); //TODO vérifié pour ne pas dépasser du cadre
+            ui_print_path(DefaultBox,getmaxy(DefaultBox)/2,getmaxx(DefaultBox)/2-25/2+17, local_cwd);
             mvwprintw(DefaultBox,getmaxy(DefaultBox)/2+1,getmaxx(DefaultBox)/2-25/2+1,"MOT DE PASSE  : (pas fonctionel encore)");
             wattroff(DefaultBox, COLOR_PAIR(9) | A_BOLD);
 
             wattron(DefaultBox, COLOR_PAIR(13) | A_BOLD);
-            mvwprintw(DefaultBox,getmaxy(DefaultBox)/2+3,getmaxx(DefaultBox)/2-18/2,"PRESS [\u21b2] TO START");
+            mvwprintw(DefaultBox,getmaxy(DefaultBox)/2+3,getmaxx(DefaultBox)/2-18/2,"PRESS ["symb_ENTER"] TO START");
             wattroff(DefaultBox, COLOR_PAIR(13) | A_BOLD);  
             
             
@@ -194,8 +251,12 @@ void FileUI(WINDOW *DefaultBox, WINDOW *LeftBox, WINDOW *RightBox){
             exit(EXIT_FAILURE);
         }
         else {
+            wattron(LeftBox, COLOR_PAIR(11) | A_BOLD);
+            wattron(RightBox, COLOR_PAIR(11) | A_BOLD);
             ui_print_path(LeftBox, 1, 1, local_cwd);
             ui_print_path(RightBox, 1, 1, local_cwd);
+            wattroff(LeftBox, COLOR_PAIR(11) | A_BOLD);
+            wattroff(RightBox, COLOR_PAIR(11) | A_BOLD);
         }
         if (DefaultBox != NULL && LeftBox != NULL && RightBox != NULL) {
             wattron(DefaultBox, COLOR_PAIR(8) | A_BOLD);
@@ -209,8 +270,12 @@ void FileUI(WINDOW *DefaultBox, WINDOW *LeftBox, WINDOW *RightBox){
                 exit(EXIT_FAILURE);
             }
             else {
+                wattron(LeftBox, COLOR_PAIR(11) | A_BOLD);
+                wattron(RightBox, COLOR_PAIR(11) | A_BOLD);
                 ui_print_path(LeftBox, 1, 1, local_cwd);
                 ui_print_path(RightBox, 1, 1, local_cwd);
+                wattroff(LeftBox, COLOR_PAIR(11) | A_BOLD);
+                wattroff(RightBox, COLOR_PAIR(11) | A_BOLD);
             }
             wattron(LeftBox, COLOR_PAIR(9) | A_BOLD);
             struct dirent **liste;
@@ -290,6 +355,7 @@ int main(int argc, char *argv[])
     */
     int frame=0;
     int frame_rate=1000;
+    int credit=3;
     LoginUI(DefaultBox,8888);
     wtimeout(DefaultBox, frame_rate);
     while (running) {
@@ -321,7 +387,7 @@ int main(int argc, char *argv[])
             case ERR: //petite animation pour montrer que le programme est vivant
                 wattron(DefaultBox, COLOR_PAIR(8 + frame % 6) | A_BOLD); // (8 + frame % 6) \in [8, 13]
                 wborder(DefaultBox, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
-                mvwprintw(DefaultBox, 0,getmaxx(DefaultBox)/2-25/2,"UTBM A2026  |  CRÉDIT 03");
+                mvwprintw(DefaultBox, 0,getmaxx(DefaultBox)/2-25/2,"UTBM A2026  |  CRÉDIT 0%d",credit);
                 wattroff(DefaultBox, COLOR_PAIR(8 + frame % 6) | A_BOLD);
                 wrefresh(DefaultBox);
                 frame++;

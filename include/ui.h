@@ -1,6 +1,14 @@
 #ifndef UI_H
 #define UI_H
 
+/* https://www.compart.com/fr/unicode/category/So */
+#define symb_ENTER "\u21B2" // =  ↲   | ou \23CE = ⏎ à choisir
+#define symb_UARROW "\u2191" // = ↑
+#define symb_DARROW "\u2193" // =  ↓
+#define symb_SPACE "\u23b5" // = ⎵
+#define symb_TAB "\u21B9" // = ⇥
+#define symb_DEL "\u232b" // ⌫ faire attention ça prend 2 espaces et pas 1
+#include <wchar.h>
 #include <curses.h>
 #include <signal.h>
 #include <stdlib.h>
