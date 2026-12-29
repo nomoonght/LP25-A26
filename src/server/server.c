@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -14,6 +15,8 @@
 #define SERVER_PORT 8888
 #define MESSAGE_LEN 1024
 #define FILE_NAME_LEN 255
+#define CWD_SIZE 4096
+#define CWD_RESPONSE_SIZE (CWD_SIZE + 6)
 /* A choisir : conserver la meme taille de bloc que le client. */
 #define BLOCK_SIZE 4096
 
@@ -73,6 +76,95 @@ static int receive_line(int sock, char *line, size_t capacity)
 	}
 	errno = EMSGSIZE;
 	return -1;
+}
+
+/* Envoie les noms, types et tailles affiches dans le panneau serveur. */
+static int send_directory_listing(int sock, const char *directory_path)
+{
+	struct dirent **entries;
+	int total = scandir(directory_path, &entries, NULL, alphasort);
+	char response[MESSAGE_LEN];
+	int response_length;
+
+	if (total < 0) {
+		const char error_response[] = "550 Liste distante impossible\n";
+
+		perror("Lecture du repertoire distant impossible");
+		send_all(sock, error_response, sizeof(error_response) - 1);
+		return -1;
+	}
+
+	for (int i = 0; i < total; ++i) {
+		if (strlen(entries[i]->d_name) > FILE_NAME_LEN) {
+			const char error_response[] = "550 Nom distant trop long\n";
+
+			send_all(sock, error_response, sizeof(error_response) - 1);
+			for (int j = 0; j < total; ++j) {
+				free(entries[j]);
+			}
+			free(entries);
+			return -1;
+		}
+	}
+
+	response_length = snprintf(response, sizeof(response), "LIST %d\n", total);
+	if (response_length < 0 || (size_t)response_length >= sizeof(response) ||
+	    send_all(sock, response, (size_t)response_length) < 0) {
+		perror("Envoi du nombre d'elements distant impossible");
+		for (int i = 0; i < total; ++i) {
+			free(entries[i]);
+		}
+		free(entries);
+		return -1;
+	}
+
+	for (int i = 0; i < total; ++i) {
+		char entry_path[CWD_SIZE + FILE_NAME_LEN + 2];
+		struct stat file_info;
+		uint8_t type = '?';
+		uint32_t network_size[2] = {0, 0};
+		uint32_t network_name_length =
+			htonl((uint32_t)strlen(entries[i]->d_name));
+		size_t name_length = strlen(entries[i]->d_name);
+		int path_length = snprintf(entry_path, sizeof(entry_path), "%s/%s",
+					   directory_path, entries[i]->d_name);
+
+		if (path_length >= 0 && (size_t)path_length < sizeof(entry_path) &&
+		    lstat(entry_path, &file_info) == 0) {
+			if (file_info.st_size >= 0) {
+				uint64_t file_size = (uint64_t)file_info.st_size;
+
+				network_size[0] = htonl((uint32_t)(file_size >> 32));
+				network_size[1] = htonl((uint32_t)file_size);
+			}
+			if (S_ISDIR(file_info.st_mode)) {
+				type = 'D';
+			} else if (S_ISREG(file_info.st_mode)) {
+				type = 'F';
+			} else if (S_ISLNK(file_info.st_mode)) {
+				type = 'L';
+			}
+		}
+
+		if (send_all(sock, &type, sizeof(type)) < 0 ||
+		    send_all(sock, network_size, sizeof(network_size)) < 0 ||
+		    send_all(sock, &network_name_length,
+			     sizeof(network_name_length)) < 0 ||
+		    send_all(sock, entries[i]->d_name, name_length) < 0) {
+			perror("Envoi d'une entree distante impossible");
+			for (int j = 0; j < total; ++j) {
+				free(entries[j]);
+			}
+			free(entries);
+			return -1;
+		}
+	}
+
+	for (int i = 0; i < total; ++i) {
+		free(entries[i]);
+	}
+	free(entries);
+	return 0;
 }
 
 static int valid_file_name(const char *file_name)
@@ -238,6 +330,7 @@ int main(void)
 	struct sockaddr_in client_address;
 	socklen_t client_address_length = sizeof(client_address);
 	char command[MESSAGE_LEN];
+	char server_cwd[CWD_SIZE];
 
 	server_socket = socket(AF_INET, SOCK_STREAM, 0);
 	if (server_socket < 0) {
@@ -267,6 +360,12 @@ int main(void)
 		close(server_socket);
 		return 1;
 	}
+	if (getcwd(server_cwd, sizeof(server_cwd)) == NULL) {
+		perror("Recuperation du repertoire courant impossible");
+		close(server_socket);
+		return 1;
+	}
+	printf("cwd : %s\n", server_cwd);
 	printf("Serveur en attente sur le port %d...\n", SERVER_PORT);
 
 	client_socket = accept(server_socket, (struct sockaddr *)&client_address,
@@ -278,6 +377,22 @@ int main(void)
 	}
 	puts("Client connecte.");
 
+	{
+		char cwd_response[CWD_RESPONSE_SIZE];
+		int response_length = snprintf(cwd_response, sizeof(cwd_response),
+					       "CWD %s\n", server_cwd);
+
+		if (response_length < 0 ||
+		    (size_t)response_length >= sizeof(cwd_response) ||
+		    send_all(client_socket, cwd_response,
+			     (size_t)response_length) < 0) {
+			perror("Envoi du repertoire courant impossible");
+			close(client_socket);
+			close(server_socket);
+			return 1;
+		}
+	}
+
 	while (receive_line(client_socket, command, sizeof(command)) == 0) {
 		uint64_t file_size;
 		char file_name[FILE_NAME_LEN + 1];
@@ -287,6 +402,12 @@ int main(void)
 
 			send_all(client_socket, goodbye, sizeof(goodbye) - 1);
 			break;
+		}
+		if (strcmp(command, "LIST") == 0) {
+			if (send_directory_listing(client_socket, server_cwd) < 0) {
+				break;
+			}
+			continue;
 		}
 		if (parse_put_command(command, &file_size, file_name) < 0) {
 			const char error_response[] = "500 Commande invalide\n";

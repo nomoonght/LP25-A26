@@ -12,26 +12,41 @@
 * Thibault COGORDAN
 ---
 ## Compilation
-Grâce au makefile, la commande `make` génére deux éxécutable :
+Grâce au makefile, la commande `make` génère deux exécutables :
 * server situé dans bin/
 * client situé dans bin/
 
+La compilation du client nécessite la bibliothèque ncurses (sous Debian/Ubuntu :
+`sudo apt install libncurses-dev`).
+
 ## Envoi de fichier (avancement actuel)
 
-Le client se connecte au serveur sur `127.0.0.1:8888`. Il demande le chemin
-local du fichier à envoyer; le serveur écrit le fichier reçu dans son
-répertoire courant. Saisir `q` côté client termine la session. Cette étape
-implémente uniquement l'envoi brut d'un fichier, pas l'authentification,
-l'envoi de dossiers, le téléchargement, la compression ni l'interface ncurses.
+Le client se connecte au serveur sur `127.0.0.1:8888`. À la connexion, le
+serveur envoie son répertoire courant au client sous la forme `CWD <chemin>\n`;
+le client demande ensuite son contenu avec `LIST`. Le serveur renvoie les
+entrées, que l'interface affiche dans le panneau distant. Le client demande
+aussi le chemin local du fichier à envoyer; le serveur écrit le fichier reçu
+dans son répertoire courant. Dans l'interface, les flèches déplacent le
+curseur, espace marque un fichier, Tab change de panneau et `U` envoie les
+fichiers réguliers marqués depuis le panneau local. Après l'envoi, la liste
+distante est actualisée. `D` et `Z` ne sont pas encore implémentées; quitter
+l'interface se fait avec `Ctrl-X`.
 
 Le protocole de transfert sépare les commandes texte des données binaires :
 
 ```text
+CWD <chemin_du_serveur>\n
+LIST\n
+LIST <nombre_entrees>\n
+[type uint8][taille uint64 en ordre réseau][longueur_nom uint32 en ordre réseau][nom] ...
 PUT <taille_en_octets> <nom_sans_espace>\n
 150 Ready\n
 [taille_bloc uint32 en ordre réseau][octets] ... [0 uint32]
 226 Transfer complete\n
 ```
+
+Le type des entrées distantes vaut `D` (dossier), `F` (fichier), `L` (lien
+symbolique) ou `?` (autre type ou type non déterminé).
 
 Les blocs sont traités en mémoire par morceaux de 4096 octets. Un fichier vide
 est terminé par un bloc de taille zéro. Les noms contenant des espaces ou des
