@@ -8,8 +8,10 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include "../../include/ui.h"
+#include "transfert.h"
 
 
 #define SERVER_PORT 8888
@@ -17,10 +19,6 @@
 #define FILE_NAME_LEN 255
 #define CWD_SIZE 4096
 #define CWD_RESPONSE_SIZE (CWD_SIZE + 6)
-/* A choisir : taille des blocs partagee avec le serveur (4096 octets ici). */
-/* A choisir si le mode -z est ajoute : bibliotheque (piste : zlib). */
-#define BLOCK_SIZE 4096
-
 static int send_all(int sock, const void *buffer, size_t length)
 {
 	const unsigned char *data = buffer;
@@ -223,112 +221,271 @@ static const char *file_name_from_path(const char *path)
 	return file_name;
 }
 
-static int valid_file_name(const char *file_name)
+static int append_transfer_log(const char *path, int64_t file_size,
+			       const char *status, time_t sent_at);
+
+static int upload_file(int sock, const char *path, UIUploadMode ui_mode,
+                       UILogMessage log_message, void *log_context)
 {
-	size_t length = strlen(file_name);
-
-	if (length == 0 || length > FILE_NAME_LEN ||
-	    strcmp(file_name, ".") == 0 || strcmp(file_name, "..") == 0) {
-		return 0;
-	}
-	for (size_t i = 0; i < length; ++i) {
-		unsigned char character = (unsigned char)file_name[i];
-
-		if (character <= 0x20 || character == 0x7f ||
-		    character == '/' || character == '\\') {
-			return 0;
-		}
-	}
-	return 1;
-}
-
-static int upload_file(int sock, const char *path)
-{
-	FILE *input = fopen(path, "rb");
+	FILE *input;
 	struct stat file_info;
 	const char *file_name;
+	char encoded_name[FILE_NAME_LEN + 1];
 	char command[MESSAGE_LEN];
 	char response[MESSAGE_LEN];
-	uint64_t remaining;
+	char log_text[MESSAGE_LEN + sizeof("Serveur: ")];
+	transfer_mode mode;
 	int command_length;
+	time_t sent_at = time(NULL);
 
+	if (ui_mode == UI_UPLOAD_RAW) {
+		mode = MODE_BRUT;
+	} else if (ui_mode == UI_UPLOAD_COMPRESSED) {
+		mode = MODE_COMPRESSE;
+	} else {
+		fprintf(stderr, "Mode de transfert invalide.\n");
+		if (log_message != NULL) {
+			snprintf(log_text, sizeof(log_text), "Mode de transfert invalide");
+			log_message(log_context, log_text);
+			if (append_transfer_log(path, -1, log_text, sent_at) < 0) {
+				perror("Ecriture du journal impossible");
+			}
+		}
+		return 0;
+	}
+
+	input = fopen(path, "rb");
 	if (input == NULL) {
 		perror("Impossible d'ouvrir le fichier");
+		if (log_message != NULL) {
+			snprintf(log_text, sizeof(log_text), "Fichier local inaccessible");
+			log_message(log_context, log_text);
+			if (append_transfer_log(path, -1, log_text, sent_at) < 0) {
+				perror("Ecriture du journal impossible");
+			}
+		}
 		return 0;
 	}
 	if (fstat(fileno(input), &file_info) < 0 || !S_ISREG(file_info.st_mode) ||
 	    file_info.st_size < 0) {
 		fprintf(stderr, "La source doit etre un fichier regulier lisible.\n");
+		if (log_message != NULL) {
+			snprintf(log_text, sizeof(log_text),
+				 "La source doit etre un fichier regulier lisible");
+			log_message(log_context, log_text);
+			if (append_transfer_log(path, -1, log_text, sent_at) < 0) {
+				perror("Ecriture du journal impossible");
+			}
+		}
 		fclose(input);
 		return 0;
 	}
 
 	file_name = file_name_from_path(path);
-	/* A choisir : encodage des noms avec espaces (refuses provisoirement). */
-	if (!valid_file_name(file_name)) {
+	if (transfer_path_encode(file_name, encoded_name,
+				 sizeof(encoded_name)) < 0) {
 		fprintf(stderr, "Nom refuse: utilisez un nom simple sans espaces.\n");
+		if (log_message != NULL) {
+			snprintf(log_text, sizeof(log_text),
+				 "Nom refuse pour le transfert");
+			log_message(log_context, log_text);
+			if (append_transfer_log(path, (int64_t)file_info.st_size,
+						log_text, sent_at) < 0) {
+				perror("Ecriture du journal impossible");
+			}
+		}
 		fclose(input);
 		return 0;
 	}
 
-	/* A choisir : format de la commande de transfert (PUT <taille> <nom>). */
-	command_length = snprintf(command, sizeof(command), "PUT %" PRIu64 " %s\n",
-				  (uint64_t)file_info.st_size, file_name);
-	if (command_length < 0 || (size_t)command_length >= sizeof(command) ||
-	    send_all(sock, command, (size_t)command_length) < 0) {
+	command_length = snprintf(command, sizeof(command), "PUT %c %" PRIu64
+				  " %s\n", (char)mode,
+				  (uint64_t)file_info.st_size, encoded_name);
+	if (command_length < 0 || (size_t)command_length >= sizeof(command)) {
+		errno = EMSGSIZE;
 		perror("Envoi de la commande impossible");
+		if (log_message != NULL) {
+			snprintf(log_text, sizeof(log_text),
+				 "Commande de transfert invalide");
+			log_message(log_context, log_text);
+			if (append_transfer_log(path, (int64_t)file_info.st_size,
+						log_text, sent_at) < 0) {
+				perror("Ecriture du journal impossible");
+			}
+		}
+		fclose(input);
+		return -1;
+	}
+	sent_at = time(NULL);
+	if (send_all(sock, command, (size_t)command_length) < 0) {
+		perror("Envoi de la commande impossible");
+		if (log_message != NULL) {
+			snprintf(log_text, sizeof(log_text),
+				 "Envoi de la commande impossible");
+			log_message(log_context, log_text);
+			if (append_transfer_log(path, (int64_t)file_info.st_size,
+						log_text, sent_at) < 0) {
+				perror("Ecriture du journal impossible");
+			}
+		}
 		fclose(input);
 		return -1;
 	}
 
 	if (receive_line(sock, response, sizeof(response)) < 0) {
 		perror("Reception de la reponse impossible");
-		fclose(input);
-		return -1;
-	}
-	if (strncmp(response, "150 ", 4) != 0) {
-		printf("Serveur: %s\n", response);
+		if (log_message != NULL) {
+			snprintf(log_text, sizeof(log_text),
+				 "Reception de la reponse impossible");
+			log_message(log_context, log_text);
+			if (append_transfer_log(path, (int64_t)file_info.st_size,
+						log_text, sent_at) < 0) {
+				perror("Ecriture du journal impossible");
+			}
+		}
 		fclose(input);
 		return 0;
 	}
-
-	remaining = (uint64_t)file_info.st_size;
-	while (remaining > 0) {
-		unsigned char buffer[BLOCK_SIZE];
-		size_t block_length = remaining < BLOCK_SIZE
-					      ? (size_t)remaining
-					      : BLOCK_SIZE;
-		uint32_t network_length = htonl((uint32_t)block_length);
-
-		if (fread(buffer, 1, block_length, input) != block_length) {
-			fprintf(stderr, "Erreur de lecture du fichier source.\n");
-			fclose(input);
-			return -1;
-		}
-		if (send_all(sock, &network_length, sizeof(network_length)) < 0 ||
-		    send_all(sock, buffer, block_length) < 0) {
-			perror("Envoi du bloc impossible");
-			fclose(input);
-			return -1;
-		}
-		remaining -= block_length;
+	if (log_message != NULL) {
+		snprintf(log_text, sizeof(log_text), "Serveur: %s", response);
+		log_message(log_context, log_text);
 	}
+	if (strncmp(response, "150 ", 4) != 0) {
+		if (log_message != NULL &&
+		    append_transfer_log(path, (int64_t)file_info.st_size,
+					log_text, sent_at) < 0) {
+			perror("Ecriture du journal impossible");
+		}
+		fclose(input);
+		return -1;
+	}
+
 	fclose(input);
 
-	{
-		uint32_t end_marker = 0;
-
-		if (send_all(sock, &end_marker, sizeof(end_marker)) < 0) {
-			perror("Envoi de la fin de transfert impossible");
-			return -1;
+	int transfer_result = transfer_send_file(sock, path, mode);
+	if (transfer_result != TRANSFER_OK) {
+		if (transfer_result == TRANSFER_ERR_LOCAL) {
+			fprintf(stderr, "Lecture ou compression du fichier impossible.\n");
+			snprintf(log_text, sizeof(log_text),
+				 "Lecture ou compression du fichier impossible");
+		} else {
+			fprintf(stderr, "Envoi du fichier impossible.\n");
+			snprintf(log_text, sizeof(log_text), "Envoi du fichier impossible");
 		}
+		if (log_message != NULL) {
+			log_message(log_context, log_text);
+			if (append_transfer_log(path, (int64_t)file_info.st_size,
+						log_text, sent_at) < 0) {
+				perror("Ecriture du journal impossible");
+			}
+		}
+		(void)shutdown(sock, SHUT_RDWR);
+		return -1;
 	}
 
 	if (receive_line(sock, response, sizeof(response)) < 0) {
 		perror("Reception du resultat impossible");
+		if (log_message != NULL) {
+			snprintf(log_text, sizeof(log_text),
+				 "Reception du resultat impossible");
+			log_message(log_context, log_text);
+			if (append_transfer_log(path, (int64_t)file_info.st_size,
+						log_text, sent_at) < 0) {
+				perror("Ecriture du journal impossible");
+			}
+		}
 		return -1;
 	}
-	printf("Serveur: %s\n", response);
+	if (log_message != NULL) {
+		snprintf(log_text, sizeof(log_text), "Serveur: %s", response);
+		log_message(log_context, log_text);
+		if (append_transfer_log(path, (int64_t)file_info.st_size,
+					log_text, sent_at) < 0) {
+			perror("Ecriture du journal impossible");
+		}
+	}
+	return 0;
+}
+
+static int append_transfer_log(const char *path, int64_t file_size,
+			       const char *status, time_t sent_at)
+{
+	static int header_written;
+	static const char *units[] = {"B", "K", "M", "G", "T", "P", "E"};
+	const size_t unit_count = sizeof(units) / sizeof(units[0]);
+	char date_text[11];
+	char time_text[9];
+	char size_text[32];
+	struct tm local_time;
+	FILE *log_file;
+	double readable_size;
+	size_t unit = 0;
+
+	if (path == NULL || status == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (sent_at == (time_t)-1) {
+		sent_at = time(NULL);
+	}
+	if (sent_at == (time_t)-1) {
+		if (errno == 0) {
+			errno = EIO;
+		}
+		return -1;
+	}
+	if (localtime_r(&sent_at, &local_time) == NULL) {
+		return -1;
+	}
+	if (strftime(date_text, sizeof(date_text), "%d/%m/%Y", &local_time) == 0 ||
+	    strftime(time_text, sizeof(time_text), "%H:%M:%S", &local_time) == 0) {
+		errno = EOVERFLOW;
+		return -1;
+	}
+
+	if (file_size < 0) {
+		snprintf(size_text, sizeof(size_text), "Inconnu");
+	} else {
+		readable_size = (double)file_size;
+		while (readable_size >= 1024.0 && unit + 1 < unit_count) {
+			readable_size /= 1024.0;
+			++unit;
+		}
+		if (unit == 0) {
+			snprintf(size_text, sizeof(size_text), "%" PRIu64 " B",
+				 (uint64_t)file_size);
+		} else {
+			snprintf(size_text, sizeof(size_text), "%.1f %sB",
+				 readable_size, units[unit]);
+		}
+	}
+
+	log_file = fopen("log", "a");
+	if (log_file == NULL) {
+		return -1;
+	}
+	if (!header_written) {
+		if (fputc('\n', log_file) == EOF ||
+		    fprintf(log_file, "[%s - %s]\n", date_text, time_text) < 0) {
+			int saved_errno = errno == 0 ? EIO : errno;
+
+			fclose(log_file);
+			errno = saved_errno;
+			return -1;
+		}
+		header_written = 1;
+	}
+	if (fprintf(log_file, "'%s' | %s | %s | '%s'\n", path, size_text,
+		    time_text, status) < 0) {
+		int saved_errno = errno == 0 ? EIO : errno;
+
+		fclose(log_file);
+		errno = saved_errno;
+		return -1;
+	}
+	if (fclose(log_file) != 0) {
+		return -1;
+	}
 	return 0;
 }
 
@@ -403,8 +560,10 @@ int main(void)
 			return 1;
 		}
 	}
+	//IMPLEMENTER GETOPT AVEC --log POUR SET log=1 ou log=0 par défaut !!!!!
+	int log =1;
 	ui_init(server_cwd, server_ip, port, sock, server_files,
-		server_file_count, upload_file, refresh_server_files);
+		server_file_count, upload_file, refresh_server_files, log);
 	free_server_files(server_files, (size_t)server_file_count);
 	//
 
@@ -439,7 +598,7 @@ int main(void)
 		if (length == 0) {
 			continue;
 		}
-		if (upload_file(sock, path) < 0) {
+		if (upload_file(sock, path, UI_UPLOAD_RAW, NULL, NULL) < 0) {
 			break;
 		}
 	}

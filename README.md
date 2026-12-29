@@ -27,10 +27,10 @@ le client demande ensuite son contenu avec `LIST`. Le serveur renvoie les
 entrées, que l'interface affiche dans le panneau distant. Le client demande
 aussi le chemin local du fichier à envoyer; le serveur écrit le fichier reçu
 dans son répertoire courant. Dans l'interface, les flèches déplacent le
-curseur, espace marque un fichier, Tab change de panneau et `U` envoie les
-fichiers réguliers marqués depuis le panneau local. Après l'envoi, la liste
-distante est actualisée. `D` et `Z` ne sont pas encore implémentées; quitter
-l'interface se fait avec `Ctrl-X`.
+curseur, espace marque un fichier, Tab change de panneau, `U` envoie les
+fichiers réguliers marqués sans compression et `Z` les envoie compressés.
+Après l'envoi, la liste distante est actualisée. `D` n'est pas encore
+implémentée; quitter l'interface se fait avec `Ctrl-X`.
 
 Le protocole de transfert sépare les commandes texte des données binaires :
 
@@ -39,11 +39,16 @@ CWD <chemin_du_serveur>\n
 LIST\n
 LIST <nombre_entrees>\n
 [type uint8][taille uint64 en ordre réseau][longueur_nom uint32 en ordre réseau][nom] ...
-PUT <taille_en_octets> <nom_sans_espace>\n
+PUT <mode> <taille_en_octets> <nom_sans_espace>\n
 150 Ready\n
-[taille_bloc uint32 en ordre réseau][octets] ... [0 uint32]
+[taille_bloc uint32 en ordre réseau][octets bruts ou compressés] ... [0 uint32]
 226 Transfer complete\n
 ```
+
+Le mode vaut `r` pour un transfert brut et `z` pour un transfert compressé
+(RLE). La taille annoncée est toujours celle du fichier original; les blocs
+compressés sont décompressés par le serveur avant l'écriture. RLE ne garantit
+pas une taille réduite pour les données sans longues répétitions.
 
 Le type des entrées distantes vaut `D` (dossier), `F` (fichier), `L` (lien
 symbolique) ou `?` (autre type ou type non déterminé).

@@ -2,7 +2,6 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,15 +10,13 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "transfert.h"
 
 #define SERVER_PORT 8888
 #define MESSAGE_LEN 1024
 #define FILE_NAME_LEN 255
 #define CWD_SIZE 4096
 #define CWD_RESPONSE_SIZE (CWD_SIZE + 6)
-/* A choisir : conserver la meme taille de bloc que le client. */
-#define BLOCK_SIZE 4096
-
 static int send_all(int sock, const void *buffer, size_t length)
 {
 	const unsigned char *data = buffer;
@@ -186,35 +183,31 @@ static int valid_file_name(const char *file_name)
 	return 1;
 }
 
-static int write_all(int file_descriptor, const void *buffer, size_t length)
+static int parse_put_command(const char *line, transfer_mode *mode,
+			     uint64_t *file_size, char *file_name)
 {
-	const unsigned char *data = buffer;
-	size_t written = 0;
-
-	while (written < length) {
-		ssize_t result = write(file_descriptor, data + written, length - written);
-
-		if (result < 0 && errno == EINTR) {
-			continue;
-		}
-		if (result <= 0) {
-			return -1;
-		}
-		written += (size_t)result;
-	}
-	return 0;
-}
-
-static int parse_put_command(const char *line, uint64_t *file_size,
-			     char *file_name)
-{
+	char mode_text[2];
 	char size_text[32];
+	char encoded_name[FILE_NAME_LEN + 1];
 	char *end;
 	int consumed = 0;
 	unsigned long long parsed_size;
 
-	if (sscanf(line, "PUT %31s %255s%n", size_text, file_name, &consumed) != 2 ||
-	    line[consumed] != '\0' || !valid_file_name(file_name)) {
+	if (sscanf(line, "PUT %1s %31s %255s%n", mode_text, size_text,
+		   encoded_name, &consumed) != 3 ||
+	    line[consumed] != '\0') {
+		return -1;
+	}
+	if (mode_text[0] == MODE_BRUT) {
+		*mode = MODE_BRUT;
+	} else if (mode_text[0] == MODE_COMPRESSE) {
+		*mode = MODE_COMPRESSE;
+	} else {
+		return -1;
+	}
+	if (transfer_path_decode(encoded_name, file_name,
+				 FILE_NAME_LEN + 1) < 0 ||
+	    !valid_file_name(file_name)) {
 		return -1;
 	}
 	for (size_t i = 0; size_text[i] != '\0'; ++i) {
@@ -231,93 +224,36 @@ static int parse_put_command(const char *line, uint64_t *file_size,
 	return 0;
 }
 
-static int receive_file(int sock, const char *file_name, uint64_t file_size)
+static int receive_file(int sock, const char *file_name, transfer_mode mode,
+			uint64_t file_size)
 {
-	int file_descriptor;
-	uint64_t received_total = 0;
 	const char ready_response[] = "150 Ready\n";
-
-	/* A choisir : destination serveur (le repertoire courant est provisoire). */
-	/* A choisir : politique de collision (le refus d'ecraser est provisoire). */
-	file_descriptor = open(file_name, O_WRONLY | O_CREAT | O_EXCL, 0666);
-	if (file_descriptor < 0) {
-		const char error_response[] = "550 Fichier existant ou inaccessible\n";
-
-		if (send_all(sock, error_response, sizeof(error_response) - 1) < 0) {
-			perror("Envoi du refus impossible");
-			return -1;
-		}
-		return 0;
-	}
+	const char complete_response[] = "226 Transfer complete\n";
+	const char exists_response[] = "550 Fichier existant\n";
+	const char local_error_response[] = "550 Ecriture du fichier impossible\n";
 
 	if (send_all(sock, ready_response, sizeof(ready_response) - 1) < 0) {
 		perror("Envoi de la confirmation impossible");
-		close(file_descriptor);
-		unlink(file_name);
 		return -1;
 	}
 
-	while (1) {
-		uint32_t network_length;
-		uint32_t block_length;
-		unsigned char buffer[BLOCK_SIZE];
-
-		if (receive_all(sock, &network_length, sizeof(network_length)) < 0) {
-			perror("Reception de la taille du bloc impossible");
-			close(file_descriptor);
-			unlink(file_name);
-			return -1;
-		}
-		block_length = ntohl(network_length);
-		if (block_length == 0) {
-			break;
-		}
-		if (block_length > BLOCK_SIZE ||
-		    (uint64_t)block_length > file_size - received_total) {
-			const char error_response[] = "550 Bloc invalide\n";
-
-			send_all(sock, error_response, sizeof(error_response) - 1);
-			close(file_descriptor);
-			unlink(file_name);
-			return -1;
-		}
-		if (receive_all(sock, buffer, block_length) < 0 ||
-		    write_all(file_descriptor, buffer, block_length) < 0) {
-			perror("Reception ou ecriture du bloc impossible");
-			close(file_descriptor);
-			unlink(file_name);
-			return -1;
-		}
-		received_total += block_length;
-	}
-
-	if (received_total != file_size) {
-		const char error_response[] = "550 Taille du fichier incoherente\n";
-
-		send_all(sock, error_response, sizeof(error_response) - 1);
-		close(file_descriptor);
-		unlink(file_name);
+	int result = transfer_recv_file(sock, file_name, mode, file_size);
+	if (result == TRANSFER_ERR_NET) {
+		fprintf(stderr, "Erreur de reception du transfert.\n");
 		return -1;
 	}
-	if (close(file_descriptor) < 0) {
-		const char error_response[] = "550 Ecriture du fichier impossible\n";
-
-		perror("Fermeture du fichier impossible");
-		send_all(sock, error_response, sizeof(error_response) - 1);
-		unlink(file_name);
+	if (result == TRANSFER_ERR_EXISTE) {
+		return send_all(sock, exists_response, sizeof(exists_response) - 1);
+	}
+	if (result != TRANSFER_OK) {
+		return send_all(sock, local_error_response,
+				sizeof(local_error_response) - 1);
+	}
+	if (send_all(sock, complete_response, sizeof(complete_response) - 1) < 0) {
+		perror("Envoi du resultat impossible");
 		return -1;
 	}
-
-	{
-		const char complete_response[] = "226 Transfer complete\n";
-
-		if (send_all(sock, complete_response, sizeof(complete_response) - 1) < 0) {
-			perror("Envoi du resultat impossible");
-			return -1;
-		}
-	}
-	printf("Fichier recu: %s (%" PRIu64 " octets)\n", file_name,
-	       received_total);
+	printf("Fichier recu: %s (%" PRIu64 " octets)\n", file_name, file_size);
 	return 0;
 }
 
@@ -394,6 +330,7 @@ int main(void)
 	}
 
 	while (receive_line(client_socket, command, sizeof(command)) == 0) {
+		transfer_mode mode;
 		uint64_t file_size;
 		char file_name[FILE_NAME_LEN + 1];
 
@@ -409,7 +346,7 @@ int main(void)
 			}
 			continue;
 		}
-		if (parse_put_command(command, &file_size, file_name) < 0) {
+		if (parse_put_command(command, &mode, &file_size, file_name) < 0) {
 			const char error_response[] = "500 Commande invalide\n";
 
 			if (send_all(client_socket, error_response,
@@ -418,7 +355,7 @@ int main(void)
 			}
 			continue;
 		}
-		if (receive_file(client_socket, file_name, file_size) < 0) {
+		if (receive_file(client_socket, file_name, mode, file_size) < 0) {
 			break;
 		}
 	}

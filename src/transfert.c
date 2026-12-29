@@ -1,5 +1,5 @@
 #define _XOPEN_SOURCE 700 
-#include "transfer.h"
+#include "transfert.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <limits.h> 
+#include <sys/socket.h>
 
 /* Écrit intégralement un tampon, même si plusieurs appels write sont nécessaires. */
 static int write_all(int fd, const void *buf, size_t n){
@@ -49,14 +50,30 @@ static int read_all(int fd, void *buf, size_t n){
     return 0;
 }
 
+static int send_all(int sock, const void *buf, size_t n){
+    const unsigned char *p = buf;
+    while(n > 0){
+        ssize_t sent = send(sock, p, n, MSG_NOSIGNAL);
+        if(sent < 0 && errno == EINTR){
+            continue;
+        }
+        if(sent <= 0){
+            return -1;
+        }
+        p += (size_t)sent;
+        n -= (size_t)sent;
+    }
+    return 0;
+}
+
 /* Envoie un bloc : sa taille réseau puis ses données, et zéro pour terminer. */
 static int send_block(int sock, const unsigned char *data, uint32_t len){
     /* htonl garantit le même ordre des octets pour l'émetteur et le récepteur. */
     uint32_t net = htonl(len);
-    if(write_all(sock, &net, sizeof net)< 0){
+    if(send_all(sock, &net, sizeof net)< 0){
         return -1;
     }
-    return len ? write_all(sock, data, len) : 0;
+    return len ? send_all(sock, data, len) : 0;
 }
 
 /* Lit le fichier local par blocs et les envoie au serveur. */
