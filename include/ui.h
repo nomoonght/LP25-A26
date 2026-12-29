@@ -1,27 +1,17 @@
 #ifndef UI_H
 #define UI_H
 
-/* https://www.compart.com/fr/unicode/category/So */
-#define symb_ENTER "\u21B2" // =  ↲   | ou \23CE = ⏎ à choisir
-#define symb_UARROW "\u2191" // = ↑
-#define symb_DARROW "\u2193" // =  ↓
-#define symb_SPACE "\u23b5" // = ⎵
-#define symb_TAB "\u21B9" // = ⇥
-#define symb_DEL "\u232b" // ⌫ faire attention ça prend 2 espaces et pas 1
-#define symb_is_select "\u203b" // ※
-#define symb_current_select "\u21e8"// ⇨
 #include <stdint.h>
-#include <wchar.h>
-#include <curses.h>
-#include <signal.h>
-#include <stdlib.h>
-#include <stdio.h>
-#include <unistd.h>
-#include <errno.h>
-#include <string.h>
-#include <dirent.h>
-#include <sys/stat.h>
-#include <locale.h>
+
+#define UI_SYMBOL_ENTER "\u21B2"
+#define UI_SYMBOL_UP "\u2191"
+#define UI_SYMBOL_DOWN "\u2193"
+#define UI_SYMBOL_SPACE "\u23b5"
+#define UI_SYMBOL_TAB "\u21B9"
+#define UI_SYMBOL_DELETE "\u232b"
+#define UI_SYMBOL_SELECTED "\u203b"
+#define UI_SYMBOL_CURRENT "\u21e8"
+#define UI_SYMBOL_RIGHTLEFT "\u21C6"
 
 typedef struct {
     char *name;
@@ -30,23 +20,21 @@ typedef struct {
     int selected;
 } UIFileEntry;
 
-typedef int (*UIUploadFile)(int sock, const char *path);
+typedef enum {
+    UI_UPLOAD_RAW,
+    UI_UPLOAD_COMPRESSED
+} UIUploadMode;
+
+/* Ces callbacks délèguent les échanges réseau au client. */
+typedef void (*UILogMessage)(void *context, const char *message);
+typedef int (*UIUploadFile)(int sock, const char *path, UIUploadMode mode,
+                            UILogMessage log_message, void *log_context);
 typedef int (*UIRefreshServerFiles)(int sock, UIFileEntry **files,
                                     int *file_count);
 
-typedef struct {
-    int R;
-    int G;
-    int B;
-} color;
-
-typedef struct {
-    int lines;
-    int columns;
-} BoxSize;
-void ui_init(char* server_cwd, char* server_ip, int server_port,
-             int sock, UIFileEntry* server_files, int server_total,
+void ui_init(const char *server_cwd, const char *server_ip, int server_port,
+             int sock, UIFileEntry *server_files, int server_total,
              UIUploadFile upload_file,
-             UIRefreshServerFiles refresh_server_files);
+             UIRefreshServerFiles refresh_server_files, int log);
 
 #endif

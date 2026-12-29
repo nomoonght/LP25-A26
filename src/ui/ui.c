@@ -1,154 +1,247 @@
 #ifndef _XOPEN_SOURCE
 #define _XOPEN_SOURCE 700
 #endif
+
+#include <curses.h>
+#include <dirent.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <locale.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wchar.h>
+
 #include "../../include/ui.h"
-/* Code basé sur la documentation de ncurses notament https://invisible-island.net/ncurses/ncurses-intro.html */
+
+#define LOCAL_CWD_SIZE 4096
+#define UI_LOG_TEXT_SIZE 1024
+#define MIN_TERMINAL_LINES 24
+#define MIN_TERMINAL_COLUMNS 80
+#define UI_COLOR_RED 8
+#define UI_COLOR_CYAN 9
+#define UI_COLOR_VIOLET 10
+#define UI_COLOR_GRAY 11
+#define UI_COLOR_YELLOW 12
+#define UI_COLOR_GREEN 13
+#define UI_COLOR_SELECTED 14
+#define UI_COLOR_SELECTED_MARK 15
+#define UI_COLOR_WHITE 16
+#define LOGIN_ANIMATION_TIMEOUT 1000
+
+typedef struct {
+    int red;
+    int green;
+    int blue;
+} UIColor;
+
+typedef struct {
+    int lines;
+    int columns;
+} BoxSize;
+
+typedef struct {
+    WINDOW *default_window;
+    WINDOW *local_window;
+    WINDOW *server_window;
+    WINDOW *log_win;
+    int log_enabled;
+    char log_text[UI_LOG_TEXT_SIZE];
+    const char *local_cwd;
+    const char *server_cwd;
+    UIFileEntry *local_files;
+    int local_total;
+    UIFileEntry **server_files;
+    int *server_total;
+    int current_line[2];
+    int active_pane;
+    int sock;
+    UIUploadFile upload_file;
+    UIRefreshServerFiles refresh_server_files;
+} UIState;
+
+enum {
+    UI_PAGE_LOGIN,
+    UI_PAGE_FILES
+};
+
 static void finish(int sig);
+static void refresh_file_ui(const UIState *ui);
 
+static UIColor hex_to_rgb(const char *hex);
+static void define_color(int index, UIColor color, int background);
+static void initialize_colors(void);
 
+/* Définit la palette de couleurs utilisée par les deux panneaux. */
+static UIColor hex_to_rgb(const char *hex)
+{
+    unsigned int red, green, blue;
 
-
-//Parceque HEX > rgb :3
-//Pas de vérification de la validité de HEX, les couleurs étants hardcodés
-color HEX_to_RGB(char HEX[6]) {
-    color c = {0, 0, 0};
-    sscanf(HEX, "%2x%2x%2x", &c.R, &c.G, &c.B);
-    return c;
-}
-void new_color(int index, color c, int BG){
-    init_color(index, c.R*1000/255, c.G*1000/255, c.B*1000/255);
-    init_pair(index, index, BG);
-
-}
-void init_colors(){ //hardcodé
-    //0...7 déja pris par les couleurs de base (pas belles), on commence à 8
-    if (!has_colors()) {
-        fprintf(stderr, "Erreur : Votre terminal ne supporte pas les couleurs\n");
-
-        exit(EXIT_FAILURE);
+    if (sscanf(hex, "%2x%2x%2x", &red, &green, &blue) != 3) {
+        return (UIColor){0, 0, 0};
     }
-    new_color(8, HEX_to_RGB("FF0000"), COLOR_BLACK); //Red
-    new_color(9, HEX_to_RGB("00FFFF"), COLOR_BLACK); //Cyan
-    new_color(10, HEX_to_RGB("FF00FF"), COLOR_BLACK); //Violet
-    new_color(11, HEX_to_RGB("676767"), COLOR_BLACK); //grey
-    new_color(12, HEX_to_RGB("FFFF00"), COLOR_BLACK); //Yellow
-    new_color(13, HEX_to_RGB("00FF00"), COLOR_BLACK); //Green
-    new_color(14, HEX_to_RGB("000000"), COLOR_WHITE ); //noir sur fond blanc
-    new_color(15, HEX_to_RGB("5C3A21"), COLOR_WHITE);
-    
+    return (UIColor){(int)red, (int)green, (int)blue};
 }
 
-//gere l'affichage d'un chemin dans une fenetre ncurses, en tronquant le chemin si il est trop long pour la fenetre
-int ui_print_path(WINDOW *win, int y, int x, const char *path){
-    
-    if (win == NULL || path == NULL)
+static void define_color(int index, UIColor color, int background)
+{
+    init_color(index, color.red * 1000 / 255,
+               color.green * 1000 / 255, color.blue * 1000 / 255);
+    init_pair(index, index, background);
+}
+
+static void initialize_colors(void)
+{
+    define_color(UI_COLOR_RED, hex_to_rgb("FF0000"), COLOR_BLACK);
+    define_color(UI_COLOR_CYAN, hex_to_rgb("00FFFF"), COLOR_BLACK);
+    define_color(UI_COLOR_VIOLET, hex_to_rgb("FF00FF"), COLOR_BLACK);
+    define_color(UI_COLOR_GRAY, hex_to_rgb("676767"), COLOR_BLACK);
+    define_color(UI_COLOR_YELLOW, hex_to_rgb("FFFF00"), COLOR_BLACK);
+    define_color(UI_COLOR_GREEN, hex_to_rgb("00FF00"), COLOR_BLACK);
+    define_color(UI_COLOR_SELECTED, hex_to_rgb("000000"), COLOR_WHITE);
+    define_color(UI_COLOR_SELECTED_MARK, hex_to_rgb("5C3A21"), COLOR_WHITE);
+    init_pair(UI_COLOR_WHITE, COLOR_WHITE, COLOR_BLACK);
+}
+
+/* Affiche un chemin en le tronquant sans couper le dernier composant. */
+static int print_path(WINDOW *win, int y, int x, const char *path)
+{
+    int rows, columns;
+
+    if (win == NULL || path == NULL) {
         return ERR;
+    }
 
-    int rows, cols;
-    getmaxyx(win, rows, cols);
+    getmaxyx(win, rows, columns);
 
-    /* Garde une colonne pour la bordure droite. */
-    if (y < 0 || y >= rows || x < 0 || x >= cols - 1)
+    if (y < 0 || y >= rows || x < 0 || x >= columns - 1) {
         return ERR;
+    }
 
-    int available = cols - x - 1;
+    int available = columns - x - 1;
     size_t path_len = strlen(path);
 
-    if (path_len <= (size_t)available)
+    if (path_len <= (size_t)available) {
         return mvwaddnstr(win, y, x, path, (int)path_len);
+    }
 
-    if (available <= 3)
+    if (available <= 3) {
         return mvwaddnstr(win, y, x, "...", available);
+    }
 
     size_t suffix_limit = (size_t)available - 3;
     const char *suffix = NULL;
 
     for (const char *p = path; *p != '\0'; ++p) {
-        if ((*p == '/' || *p == '\\') && strlen(p) <= suffix_limit) {
+        size_t suffix_length = path_len - (size_t)(p - path);
+        if ((*p == '/' || *p == '\\') && suffix_length <= suffix_limit) {
             suffix = p;
             break;
         }
     }
-    
 
-    if (mvwaddnstr(win, y, x, "...", 3) == ERR)
+    if (mvwaddnstr(win, y, x, "...", 3) == ERR) {
         return ERR;
+    }
 
-    if (suffix == NULL)
-        return OK; /* Aucun nom entier ne tient après les points. */
+    if (suffix == NULL) {
+        return OK;
+    }
 
     return mvwaddnstr(win, y, x + 3, suffix, (int)strlen(suffix));
 }
 
 
-int next_commande(WINDOW *default_win,const char *chaine, int *col, int *Line){
-    if (default_win == NULL || chaine == NULL || col == NULL || Line == NULL ||
-        *col < 0 || *Line < 0)
+static int print_command(WINDOW *default_win, const char *command,
+                         int window_rows, int window_columns,
+                         int *column, int *line)
+{
+    if (default_win == NULL || command == NULL || column == NULL ||
+        line == NULL || *column < 0 || *line < 0) {
         return ERR;
+    }
 
-    mbstate_t etat = {0};
-    const char *p = chaine;
-    int largeur = 0;
+    mbstate_t state = {0};
+    const char *position = command;
+    int text_columns = 0;
 
-    while (*p != '\0') {
-        wchar_t caractere;
-        size_t octets = mbrtowc(&caractere, p, MB_CUR_MAX, &etat);
+    while (*position != '\0') {
+        wchar_t character;
+        size_t bytes = mbrtowc(&character, position, MB_CUR_MAX, &state);
 
-        if (octets == (size_t)-1 || octets == (size_t)-2)
-            return ERR; /* Séquence multioctet invalide ou incomplète. */
-
-        int colonnes = wcwidth(caractere);
-        if (colonnes < 0)
+        if (bytes == (size_t)-1 || bytes == (size_t)-2) {
             return ERR;
+        }
 
-        largeur += colonnes;
-        p += octets;
+        int character_columns = wcwidth(character);
+        if (character_columns < 0) {
+            return ERR;
+        }
+
+        text_columns += character_columns;
+        position += bytes;
     }
 
-    int largeur_fenetre = getmaxx(default_win) - 1;
-    if (largeur_fenetre <= 1 || largeur > largeur_fenetre - 1)
+    --window_columns;
+    if (window_columns <= 1 || text_columns > window_columns - 1) {
         return ERR;
-
-    if (*col + largeur >= largeur_fenetre) {
-        *Line += 2;
-        *col = 1;
     }
 
-    if (*Line >= getmaxy(default_win) - 1)
-        return ERR;
+    if (*column + text_columns >= window_columns) {
+        *line += 2;
+        *column = 1;
+    }
 
-    if (mvwprintw(default_win, *Line, *col, "%s", chaine) == ERR)
+    if (*line >= window_rows - 1) {
         return ERR;
+    }
 
-    *col += largeur;
-    return largeur;
+    if (mvwprintw(default_win, *line, *column, "%s", command) == ERR) {
+        return ERR;
+    }
+
+    *column += text_columns;
+    return text_columns;
 }
-void print_controls_bellow_in(WINDOW *top_win, WINDOW *default_win) {
-    wattron(default_win, COLOR_PAIR(12));
-    //on se déplace en dessous des boites
 
-    int Line=getmaxy(top_win)+1;
-    mvwprintw(default_win, Line-1, 1, "Commandes :");
-    //codes unicode pour les flèches : \u2190 \u2191 \u2192 \u2193
-    int col=1;
-    if  (next_commande(default_win,"[ "symb_UARROW" / "symb_DARROW" ] : Naviguer    |    ",&col,&Line) == ERR
-        || next_commande(default_win, "[ "symb_ENTER" ] : Ouvrir    |    ",&col, &Line) == ERR
-        || next_commande(default_win, "[ "symb_SPACE" ] : Choisir    |    ",&col, &Line) == ERR
-        || next_commande(default_win, "[ "symb_TAB" ] : Changer de joueur    |    ",&col, &Line)  == ERR
-        || next_commande(default_win, "[ U ] : Envoyer    |    ",&col, &Line)  == ERR
-        || next_commande(default_win, "[ Z ] : Envoyer (compressé)    |    ",&col, &Line)  == ERR
-        || next_commande(default_win, "[ D ] : Télécharger    |    ",&col, &Line)  == ERR
-        || next_commande(default_win, "[ "symb_DEL"  ] : Supprimer    |    ",&col, &Line)  == ERR
-        || next_commande(default_win, "[ ^X ] : Quitter",&col, &Line) == ERR
-        )
-    {
-        wattroff(default_win, COLOR_PAIR(12));
+static void print_controls_below(WINDOW *top_win, WINDOW *default_win)
+{
+    static const char *controls[] = {
+        "[ " UI_SYMBOL_UP " / " UI_SYMBOL_DOWN " ] : Naviguer    |    ",
+        "[ "UI_SYMBOL_RIGHTLEFT" ] : Changer de Page    |    ",
+        "[ " UI_SYMBOL_ENTER " ] : Ouvrir    |    ",
+        "[ " UI_SYMBOL_SPACE " ] : Choisir    |    ",
+        "[ " UI_SYMBOL_TAB " ] : Changer de joueur    |    ",
+        "[ U ] : Envoyer    |    ",
+        "[ Z ] : Envoyer (compressé)    |    ",
+        "[ D ] : Télécharger    |    ",
+        "[ " UI_SYMBOL_DELETE "  ] : Supprimer    |    ",
+        "[ ^X ] : Quitter"
+    };
+    int top_rows, window_rows, window_columns;
+    int line, column = 1;
+    int control_count = (int)(sizeof(controls) / sizeof(controls[0]));
+
+    if (top_win == NULL || default_win == NULL) {
         return;
     }
 
-    wattroff(default_win, COLOR_PAIR(12));
+    top_rows = getmaxy(top_win);
+    getmaxyx(default_win, window_rows, window_columns);
+    line = top_rows + 1;
+    wattron(default_win, COLOR_PAIR(UI_COLOR_YELLOW));
+    mvwprintw(default_win, line - 1, 1, "Commandes :");
 
+    for (int i = 0; i < control_count; ++i) {
+        if (print_command(default_win, controls[i], window_rows,
+                          window_columns, &column, &line) == ERR) {
+            break;
+        }
+    }
+    wattroff(default_win, COLOR_PAIR(UI_COLOR_YELLOW));
 }
 
 
@@ -232,10 +325,11 @@ static int get_local_files(UIFileEntry **files, int *total)
 static void format_file_size(uint64_t size, char *text, size_t capacity)
 {
     static const char *units[] = {"B", "K", "M", "G", "T", "P", "E"};
+    const size_t unit_count = sizeof(units) / sizeof(units[0]);
     double readable_size = (double)size;
     size_t unit = 0;
 
-    while (readable_size >= 1024.0 && unit + 1 < sizeof(units) / sizeof(units[0])) {
+    while (readable_size >= 1024.0 && unit + 1 < unit_count) {
         readable_size /= 1024.0;
         ++unit;
     }
@@ -285,12 +379,12 @@ static void print_file_name(WINDOW *win, int y, int x, const char *name,
 }
 
 static void print_cwd(WINDOW *win, int par_page, UIFileEntry *files, int total,
-                      int current_line, int active, short base_color,
-                      int server_pane)
+                      int current_line, int active, short base_color)
 {
     int page = par_page > 0 ? current_line / par_page : 0;
     int start = page * par_page;
     int end = start + par_page;
+    int columns = getmaxx(win);
 
     if (end > total) {
         end = total;
@@ -300,27 +394,24 @@ static void print_cwd(WINDOW *win, int par_page, UIFileEntry *files, int total,
 
     for (int i = start; i < end; ++i) {
         int row = i - start + 3;
-        int columns = getmaxx(win);
         int name_x = 9;
         char size_text[32];
         int size_x;
         int is_current = active && i == current_line;
-        short line_color = is_current ? 14 : base_color;
+        short line_color = is_current ? UI_COLOR_SELECTED : base_color;
         attr_t line_attributes = is_current ? A_BOLD : A_NORMAL;
 
         wattr_set(win, line_attributes, line_color, NULL);
         /* Le fond doit etre applique avant de remplir toute la ligne. */
         mvwhline(win, row, 1, ' ', columns - 2);
 
-        mvwaddstr(win, row, 1, is_current ? symb_current_select : " ");
+        mvwaddstr(win, row, 1, is_current ? UI_SYMBOL_CURRENT : " ");
         if (files[i].selected) {
-            short selected_color;
-
-            selected_color = is_current ? 15 : 13;
-
+            short selected_color =
+                is_current ? UI_COLOR_SELECTED_MARK : UI_COLOR_GREEN;
             wattr_set(win, line_attributes, selected_color, NULL);
         }
-        mvwaddstr(win, row, 3, files[i].selected ? symb_is_select : " ");
+        mvwaddstr(win, row, 3, files[i].selected ? UI_SYMBOL_SELECTED : " ");
         switch (files[i].type) {
             case 'D':
                 mvwaddstr(win, row, 5, "[D]");
@@ -353,93 +444,85 @@ static void print_cwd(WINDOW *win, int par_page, UIFileEntry *files, int total,
 
 
 
-void LoginUI(WINDOW *DefaultBox,char* local_cwd,char* server_ip, int port){
-    if (has_colors()) {
-        /*---*/
-        if (DefaultBox != NULL) {
-            
-            wborder(DefaultBox, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
-            mvwprintw(DefaultBox, 0,getmaxx(DefaultBox)/2-25/2,"UTBM A2026  |  TOKENS 03");
-            wattron(DefaultBox, COLOR_PAIR(12) | A_BOLD);
-            mvwprintw(DefaultBox,getmaxy(DefaultBox)/2-4,getmaxx(DefaultBox)/2-16/2,"LP25 SERVEUR FTP");
-            wattroff(DefaultBox, COLOR_PAIR(12) | A_BOLD);
+static void draw_login_screen(WINDOW *window, const char *local_cwd,
+                              const char *server_ip, int port)
+{
+    int rows, columns;
+    int center_y, center_x;
 
-            wattron(DefaultBox, COLOR_PAIR(10) | A_BOLD);
-            mvwprintw(DefaultBox,getmaxy(DefaultBox)/2-3,getmaxx(DefaultBox)/2-25/2,"* TRANSFERT DE FICHIERS *");
-            wattroff(DefaultBox, COLOR_PAIR(10) | A_BOLD);
+    getmaxyx(window, rows, columns);
+    center_y = rows / 2;
+    center_x = columns / 2;
 
-            wattron(DefaultBox, COLOR_PAIR(9) | A_BOLD);
-            /* tout est a saisir par l'utilisateur ici */
-            mvwprintw(DefaultBox,getmaxy(DefaultBox)/2-1,getmaxx(DefaultBox)/2-25/2+1,"SERVEUR       : %s:%d",server_ip,port);
-            mvwprintw(DefaultBox,getmaxy(DefaultBox)/2,getmaxx(DefaultBox)/2-25/2+1,"SOURCE        : "); //TODO vérifié pour ne pas dépasser du cadre
-            ui_print_path(DefaultBox,getmaxy(DefaultBox)/2,getmaxx(DefaultBox)/2-25/2+17, local_cwd);
-            mvwprintw(DefaultBox,getmaxy(DefaultBox)/2+1,getmaxx(DefaultBox)/2-25/2+1,"MOT DE PASSE  : (pas fonctionel encore)");
-            wattroff(DefaultBox, COLOR_PAIR(9) | A_BOLD);
+    wborder(window, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,
+            ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
+    mvwprintw(window, 0, center_x - 25 / 2, "UTBM A2026  |  TOKENS 03");
 
-            wattron(DefaultBox, COLOR_PAIR(13) | A_BOLD);
-            mvwprintw(DefaultBox,getmaxy(DefaultBox)/2+3,getmaxx(DefaultBox)/2-18/2,"PRESS ["symb_ENTER"] TO START");
-            wattroff(DefaultBox, COLOR_PAIR(13) | A_BOLD);  
-            
-            
-        }
-        else {
-            fprintf(stderr, "Erreur : Fenetre(s) NULL\n");
-            exit(EXIT_FAILURE);
-        }
-    }
-    else {
-        fprintf(stderr, "Erreur : Votre terminal ne supporte pas les couleurs\n");
-        exit(EXIT_FAILURE);
-    }
+    wattron(window, COLOR_PAIR(UI_COLOR_YELLOW) | A_BOLD);
+    mvwprintw(window, center_y - 4, center_x - 16 / 2, "LP25 SERVEUR FTP");
+    wattroff(window, COLOR_PAIR(UI_COLOR_YELLOW) | A_BOLD);
 
-        
-    /*---*/
+    wattron(window, COLOR_PAIR(UI_COLOR_VIOLET) | A_BOLD);
+    mvwprintw(window, center_y - 3, center_x - 25 / 2,
+              "* TRANSFERT DE FICHIERS *");
+    wattroff(window, COLOR_PAIR(UI_COLOR_VIOLET) | A_BOLD);
 
+    wattron(window, COLOR_PAIR(UI_COLOR_CYAN) | A_BOLD);
+    mvwprintw(window, center_y - 1, center_x - 25 / 2 + 1,
+              "SERVEUR       : %s:%d", server_ip, port);
+    mvwprintw(window, center_y, center_x - 25 / 2 + 1, "SOURCE        : ");
+    print_path(window, center_y, center_x - 25 / 2 + 17, local_cwd);
+    mvwprintw(window, center_y + 1, center_x - 25 / 2 + 1,
+              "MOT DE PASSE  : (pas fonctionel encore)");
+    wattroff(window, COLOR_PAIR(UI_COLOR_CYAN) | A_BOLD);
+
+    wattron(window, COLOR_PAIR(UI_COLOR_GREEN) | A_BOLD);
+    mvwprintw(window, center_y + 3, center_x - 18 / 2,
+              "PRESS [" UI_SYMBOL_ENTER "] TO START");
+    wattroff(window, COLOR_PAIR(UI_COLOR_GREEN) | A_BOLD);
 }
 
-static void FileUI(WINDOW *DefaultBox, WINDOW *LeftBox, WINDOW *RightBox,
-                   char *local_cwd, char *server_cwd,
-                   UIFileEntry *local_files, int local_total,
-                   UIFileEntry *server_files, int server_total,
-                   int local_line, int server_line, int active_pane)
+static void draw_file_screen(WINDOW *default_window, WINDOW *local_window,
+                             WINDOW *server_window, const char *local_cwd,
+                             const char *server_cwd,
+                             UIFileEntry *local_files, int local_total,
+                             UIFileEntry *server_files, int server_total,
+                             int local_line, int server_line, int active_pane)
 {
-    if (has_colors()) {
-        werase(LeftBox);
-        werase(RightBox);
+    int local_rows = getmaxy(local_window);
+    int server_rows = getmaxy(server_window);
 
-        wattron(LeftBox, COLOR_PAIR(9) | A_BOLD);
-        wborder(LeftBox, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,
-                ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
-        wattroff(LeftBox, COLOR_PAIR(9) | A_BOLD);
-        wattron(RightBox, COLOR_PAIR(10) | A_BOLD);
-        wborder(RightBox, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,
-                ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
-        wattroff(RightBox, COLOR_PAIR(10) | A_BOLD);
+    werase(local_window);
+    werase(server_window);
 
-        wattron(LeftBox, COLOR_PAIR(11) | A_BOLD);
-        wattron(RightBox, COLOR_PAIR(11) | A_BOLD);
-        ui_print_path(LeftBox, 1, 1, local_cwd);
-        ui_print_path(RightBox, 1, 1, server_cwd);
-        wattroff(LeftBox, COLOR_PAIR(11) | A_BOLD);
-        wattroff(RightBox, COLOR_PAIR(11) | A_BOLD);
+    wattron(local_window, COLOR_PAIR(UI_COLOR_CYAN) | A_BOLD);
+    wborder(local_window, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,
+            ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
+    wattroff(local_window, COLOR_PAIR(UI_COLOR_CYAN) | A_BOLD);
 
-        if (DefaultBox != NULL) {
-            wattron(DefaultBox, COLOR_PAIR(8) | A_BOLD);
-            wborder(DefaultBox, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,
-                    ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
-            wattroff(DefaultBox, COLOR_PAIR(8) | A_BOLD);
-        }
+    wattron(server_window, COLOR_PAIR(UI_COLOR_VIOLET) | A_BOLD);
+    wborder(server_window, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,
+            ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
+    wattroff(server_window, COLOR_PAIR(UI_COLOR_VIOLET) | A_BOLD);
 
-        print_cwd(LeftBox, getmaxy(LeftBox) - 4, local_files, local_total,
-                  local_line, active_pane == 0, 9, 0);
-        print_cwd(RightBox, getmaxy(RightBox) - 4, server_files,
-                  server_total, server_line, active_pane == 1, 10, 1);
+    wattron(local_window, COLOR_PAIR(UI_COLOR_GRAY) | A_BOLD);
+    print_path(local_window, 1, 1, local_cwd);
+    wattroff(local_window, COLOR_PAIR(UI_COLOR_GRAY) | A_BOLD);
 
-        print_controls_bellow_in(LeftBox, DefaultBox);
-    } else {
-        fprintf(stderr, "Erreur : Fenetre(s) NULL\n");
-        exit(EXIT_FAILURE);
-    }
+    wattron(server_window, COLOR_PAIR(UI_COLOR_GRAY) | A_BOLD);
+    print_path(server_window, 1, 1, server_cwd);
+    wattroff(server_window, COLOR_PAIR(UI_COLOR_GRAY) | A_BOLD);
+
+    wattron(default_window, COLOR_PAIR(UI_COLOR_RED) | A_BOLD);
+    wborder(default_window, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,
+            ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
+    wattroff(default_window, COLOR_PAIR(UI_COLOR_RED) | A_BOLD);
+
+    print_cwd(local_window, local_rows - 4, local_files, local_total,
+              local_line, active_pane == 0, UI_COLOR_CYAN);
+    print_cwd(server_window, server_rows - 4, server_files, server_total,
+              server_line, active_pane == 1, UI_COLOR_VIOLET);
+    print_controls_below(local_window, default_window);
 }
 
 static void navigate_selection(int *current_line, int total, int direction)
@@ -451,6 +534,41 @@ static void navigate_selection(int *current_line, int total, int direction)
     } else if (direction > 0 && *current_line < total - 1) {
         ++*current_line;
     }
+}
+
+static void navigate_page(int *current_line, int total, int items_per_page,
+                          int direction)
+{
+    int page_count;
+    int current_page;
+    int target_page;
+    int page_offset;
+    int target_start;
+    int target_count;
+
+    if (total <= 0 || items_per_page <= 0) {
+        return;
+    }
+    if (*current_line < 0 || *current_line >= total) {
+        *current_line = 0;
+    }
+
+    page_count = (total - 1) / items_per_page + 1;
+    current_page = *current_line / items_per_page;
+    target_page = current_page + direction;
+    if (target_page < 0) {
+        target_page = page_count - 1;
+    } else if (target_page >= page_count) {
+        target_page = 0;
+    }
+    page_offset = *current_line % items_per_page;
+    target_start = target_page * items_per_page;
+    target_count = total - target_start;
+
+    if (page_offset >= target_count) {
+        page_offset = target_count - 1;
+    }
+    *current_line = target_start + page_offset;
 }
 
 static void toggle_file_selection(UIFileEntry *files, int total, int current_line)
@@ -475,265 +593,343 @@ static int has_selected_files(const UIFileEntry *files, int total)
     return 0;
 }
 
-static int send_selected_files(int sock, UIFileEntry *local_files,
-                               int local_total, int active_pane,
-                               UIFileEntry **server_files, int *server_total,
-                               int *server_line, UIUploadFile upload_file,
-                               UIRefreshServerFiles refresh_server_files)
+static void draw_log_window(const UIState *ui)
+{
+    if (!ui->log_enabled || ui->log_win == NULL) {
+        return;
+    }
+
+    werase(ui->log_win);
+    wattron(ui->log_win, COLOR_PAIR(UI_COLOR_WHITE));
+    box(ui->log_win, 0, 0);
+    mvwaddnstr(ui->log_win, 1, 1, ui->log_text, getmaxx(ui->log_win) - 2);
+    wattroff(ui->log_win, COLOR_PAIR(UI_COLOR_WHITE));
+    wrefresh(ui->log_win);
+}
+
+static void set_log_message(void *context, const char *message)
+{
+    UIState *ui = context;
+
+    if (ui == NULL || !ui->log_enabled || message == NULL) {
+        return;
+    }
+    snprintf(ui->log_text, sizeof(ui->log_text), "%s", message);
+    draw_log_window(ui);
+}
+
+static int send_selected_files(UIState *ui, UIUploadMode mode)
 {
     int sent_file = 0;
 
-    if (active_pane != 0) {
+    if (ui->active_pane != 0) {
         return 0;
     }
-    for (int i = 0; i < local_total; ++i) {
-        if (!local_files[i].selected || local_files[i].type != 'F') {
+    for (int i = 0; i < ui->local_total; ++i) {
+        if (!ui->local_files[i].selected || ui->local_files[i].type != 'F') {
             continue;
         }
-        if (upload_file(sock, local_files[i].name) < 0) {
+        UILogMessage log_message =
+            ui->log_enabled ? set_log_message : NULL;
+
+        if (ui->upload_file(ui->sock, ui->local_files[i].name, mode,
+                            log_message, ui) < 0) {
             if (sent_file) {
-                refresh_server_files(sock, server_files, server_total);
+                if (ui->refresh_server_files(ui->sock, ui->server_files,
+                                             ui->server_total) < 0) {
+                    return -1;
+                }
             }
             return -1;
         }
         sent_file = 1;
     }
-    if (sent_file && refresh_server_files(sock, server_files, server_total) < 0) {
+    if (sent_file &&
+        ui->refresh_server_files(ui->sock, ui->server_files,
+                                 ui->server_total) < 0) {
         return -1;
     }
-    if (*server_line >= *server_total) {
-        *server_line = *server_total > 0 ? *server_total - 1 : 0;
+    if (ui->current_line[1] >= *ui->server_total) {
+        ui->current_line[1] = *ui->server_total > 0
+                                  ? *ui->server_total - 1
+                                  : 0;
     }
     return 0;
+}
+
+static void upload_selected_files(UIState *ui, UIUploadMode mode)
+{
+    clearok(ui->default_window, TRUE);
+    if (send_selected_files(ui, mode) < 0) {
+        beep();
+    }
+    refresh_file_ui(ui);
 }
 
 static void download_selected_file(void)
 {
 }
 
-static void refresh_file_ui(WINDOW *DefaultBox, WINDOW *LeftBox,
-                            WINDOW *RightBox, char *local_cwd,
-                            char *server_cwd, UIFileEntry *local_files,
-                            int local_total, UIFileEntry *server_files,
-                            int server_total, int local_line, int server_line,
-                            int active_pane)
+static void refresh_file_ui(const UIState *ui)
 {
-    FileUI(DefaultBox, LeftBox, RightBox, local_cwd, server_cwd,
-           local_files, local_total, server_files, server_total,
-           local_line, server_line, active_pane);
+    draw_file_screen(ui->default_window, ui->local_window, ui->server_window,
+                     ui->local_cwd, ui->server_cwd, ui->local_files,
+                     ui->local_total, *ui->server_files, *ui->server_total,
+                     ui->current_line[0], ui->current_line[1],
+                     ui->active_pane);
     refresh();
-    wrefresh(LeftBox);
-    wrefresh(RightBox);
+    wrefresh(ui->local_window);
+    wrefresh(ui->server_window);
+    draw_log_window(ui);
 }
 
 
-BoxSize box_init(){
-    
-    (void) signal(SIGINT, finish);      /* arrange interrupts to terminate */
-    (void) initscr();      /* initialize the curses library */
-    keypad(stdscr, TRUE);  /* enable keyboard mapping */
-    (void) nonl();         /* tell curses not to do NL->CR/NL on output */
-    (void) cbreak();       /* take input chars one at a time, no wait for \n */
-    (void) echo();         /* echo input - in color */
-    BoxSize default_box;
-    getmaxyx(stdscr, default_box.lines, default_box.columns);
-    if (default_box.lines < 24 || default_box.columns < 80) {
+/* Initialise ncurses et vérifie que le terminal peut afficher les deux panneaux. */
+static BoxSize initialize_terminal(void)
+{
+    BoxSize screen_size;
+
+    (void)signal(SIGINT, finish);
+    if (initscr() == NULL) {
+        fprintf(stderr, "Initialisation de ncurses impossible.\n");
+        exit(EXIT_FAILURE);
+    }
+
+    keypad(stdscr, TRUE);
+    (void)nonl();
+    (void)cbreak();
+    (void)echo();
+    getmaxyx(stdscr, screen_size.lines, screen_size.columns);
+
+    if (screen_size.lines < MIN_TERMINAL_LINES ||
+        screen_size.columns < MIN_TERMINAL_COLUMNS) {
         endwin();
         fprintf(stderr, "Terminal trop petit : %d lignes x %d colonnes "
-                        "(minimum 24 x 80).\n",
-                default_box.lines, default_box.columns);
+                        "(minimum %d x %d).\n",
+                screen_size.lines, screen_size.columns,
+                MIN_TERMINAL_LINES, MIN_TERMINAL_COLUMNS);
         exit(EXIT_FAILURE);
     }
-    return default_box;
+    return screen_size;
 }
 
-
-void ui_init(char* server_cwd, char* server_ip, int server_port, int sock,
-             UIFileEntry* server_files, int server_total,
-             UIUploadFile upload_file,
-             UIRefreshServerFiles refresh_server_files)
+/* Dessine l'animation affichée pendant l'attente sur l'écran de connexion. */
+static void draw_login_animation(WINDOW *window, const BoxSize *screen_size,
+                                 int frame, int token_count, int char_typed)
 {
-    setlocale(LC_ALL, "");
-    BoxSize default_box = box_init();
-    WINDOW *DefaultBox = stdscr; //pour la lisibilité
-    WINDOW *win_local = newwin(2*default_box.lines/3, default_box.columns/2 - 1 , 0, 0);
-    WINDOW *win_server = newwin(2*default_box.lines/3, default_box.columns/2 - 1 , 0, default_box.columns/2 + 1);
-    char local_cwd[4096]; //récupere le current working directory et le prepare
-    UIFileEntry *local_files = NULL;
-    int local_total = 0;
-    int current_line[2] = {0, 0};
-    int active_pane = 0;
+    short color = (short)(UI_COLOR_RED + frame % 6);
 
-    if (getcwd(local_cwd, sizeof(local_cwd)) == NULL) {
-        fprintf(stderr, "Erreur lors de la récupération du répertoire courant : %s\n", strerror(errno));
-        exit(EXIT_FAILURE);
-    }
-    if (get_local_files(&local_files, &local_total) < 0) {
-        exit(EXIT_FAILURE);
-    }
-    /*---*/
+    wattron(window, COLOR_PAIR(color) | A_BOLD);
+    wborder(window, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,
+            ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
+    mvwprintw(window, 0, screen_size->columns / 2 - 25 / 2,
+              "UTBM A2026  |  TOKENS 0%d", token_count);
+    wattroff(window, COLOR_PAIR(color) | A_BOLD);
 
-    if (has_colors()) {
-        start_color();
-        init_colors();
-    }
+    wmove(window, screen_size->lines / 2 + 1,
+          screen_size->columns / 2 - 25 / 2 + 17 + char_typed);
+    wrefresh(window);
+}
 
-    
+void ui_init(const char *server_cwd, const char *server_ip, int server_port,
+             int sock, UIFileEntry *server_files, int server_total,
+             UIUploadFile upload_file,
+             UIRefreshServerFiles refresh_server_files, int log)
+{
+    BoxSize screen_size;
+    UIState ui = {0};
+    char local_cwd[LOCAL_CWD_SIZE];
+    int current_page = UI_PAGE_LOGIN;
     int running = 1;
-    int current_page = 0;
-    /*
-    * 0 = Login
-    * 1 = Interface local/serveur
-    */
-    int frame=0;
-    int frame_rate=1000;
-    int token=3;
-    int char_typed=0;
-    LoginUI(DefaultBox,local_cwd,server_ip,server_port);
-    move(getmaxy(DefaultBox)/2+1,getmaxx(DefaultBox)/2-25/2+17);
-    wtimeout(DefaultBox, frame_rate);
-    while (running) {
-        
-        int key = wgetch(DefaultBox);
+    int frame = 0;
+    const int token_count = 3;
+    int char_typed = 0;
 
-        switch (key){
-            case ('x' & 0x1f): // ^X
+    /* Initialisation de ncurses et création des fenêtres. */
+    setlocale(LC_ALL, "");
+    screen_size = initialize_terminal();
+    ui.default_window = stdscr;
+    ui.local_window = newwin(screen_size.lines * 2 / 3,
+                             screen_size.columns / 2 - 1, 0, 0);
+    ui.server_window = newwin(screen_size.lines * 2 / 3,
+                              screen_size.columns / 2 - 1, 0,
+                              screen_size.columns / 2 + 1);
+    if (ui.local_window == NULL || ui.server_window == NULL) {
+        fprintf(stderr, "Création des fenêtres ncurses impossible.\n");
+        endwin();
+        exit(EXIT_FAILURE);
+    }
+
+    /* Chargement des informations nécessaires aux panneaux. */
+    if (getcwd(local_cwd, sizeof(local_cwd)) == NULL) {
+        fprintf(stderr, "Répertoire local inaccessible : %s\n",
+                strerror(errno));
+        endwin();
+        exit(EXIT_FAILURE);
+    }
+    if (get_local_files(&ui.local_files, &ui.local_total) < 0) {
+        endwin();
+        exit(EXIT_FAILURE);
+    }
+
+    ui.local_cwd = local_cwd;
+    ui.server_cwd = server_cwd;
+    ui.server_files = &server_files;
+    ui.server_total = &server_total;
+    ui.sock = sock;
+    ui.upload_file = upload_file;
+    ui.refresh_server_files = refresh_server_files;
+
+    if (!has_colors()) {
+        fprintf(stderr, "Erreur : Votre terminal ne supporte pas les couleurs.\n");
+        endwin();
+        exit(EXIT_FAILURE);
+    }
+    start_color();
+    initialize_colors();
+
+    if (log == 1) {
+        ui.log_win = newwin(3, screen_size.columns, screen_size.lines-3, 0);
+        if (ui.log_win == NULL) {
+            fprintf(stderr, "Création de la fenêtre de log impossible.\n");
+            endwin();
+            exit(EXIT_FAILURE);
+        }
+        ui.log_enabled = 1;
+        snprintf(ui.log_text, sizeof(ui.log_text), "Ici s'affiche les logs");
+    }
+
+    /* Affichage de l'écran d'accueil avant l'ouverture des panneaux. */
+    draw_login_screen(ui.default_window, local_cwd, server_ip, server_port);
+    draw_log_window(&ui);
+    wmove(ui.default_window, screen_size.lines / 2 + 1,
+          screen_size.columns / 2 - 25 / 2 + 17);
+    wtimeout(ui.default_window, LOGIN_ANIMATION_TIMEOUT);
+
+    /* Boucle d'événements : les callbacks délèguent les opérations au client. */
+    while (running) {
+        int key = wgetch(ui.default_window);
+
+        switch (key) {
+            case ('x' & 0x1f):
                 running = 0;
                 break;
+
             case '\n':
             case '\r':
             case KEY_ENTER:
-                switch (current_page){
-                    case 0:
-                        current_page++;
-                        curs_set(0);
-                        noecho();
-                        wtimeout(DefaultBox, -1);
-                        werase(DefaultBox);
-                        refresh_file_ui(DefaultBox, win_local, win_server,
-                                        local_cwd, server_cwd, local_files,
-                                        local_total, server_files, server_total,
-                                        current_line[0], current_line[1],
-                                        active_pane);
-                        break;
+                if (current_page == UI_PAGE_LOGIN) {
+                    current_page = UI_PAGE_FILES;
+                    curs_set(0);
+                    noecho();
+                    wtimeout(ui.default_window, -1);
+                    werase(ui.default_window);
+                    refresh_file_ui(&ui);
                 }
                 break;
-            case KEY_UP: //naviguer
-                if (current_page == 1) {
-                    int total =
-                        active_pane == 0 ? local_total : server_total;
 
-                    navigate_selection(&current_line[active_pane], total, -1);
-                    refresh_file_ui(DefaultBox, win_local, win_server,
-                                    local_cwd, server_cwd, local_files,
-                                    local_total, server_files, server_total,
-                                    current_line[0], current_line[1],
-                                    active_pane);
-                }
-                break;
-            case KEY_DOWN: //naviguer
-                if (current_page == 1) {
-                    int total =
-                        active_pane == 0 ? local_total : server_total;
+            case KEY_UP:
+            case KEY_DOWN:
+                if (current_page == UI_PAGE_FILES) {
+                    int direction = key == KEY_UP ? -1 : 1;
+                    int total = ui.active_pane == 0
+                                    ? ui.local_total
+                                    : *ui.server_total;
 
-                    navigate_selection(&current_line[active_pane], total, 1);
-                    refresh_file_ui(DefaultBox, win_local, win_server,
-                                    local_cwd, server_cwd, local_files,
-                                    local_total, server_files, server_total,
-                                    current_line[0], current_line[1],
-                                    active_pane);
+                    navigate_selection(&ui.current_line[ui.active_pane],
+                                       total, direction);
+                    refresh_file_ui(&ui);
                 }
                 break;
-            case ' ': //choisir
-                if (current_page == 1) {
-                    UIFileEntry *files =
-                        active_pane == 0 ? local_files : server_files;
-                    int total =
-                        active_pane == 0 ? local_total : server_total;
 
-                    toggle_file_selection(files, total,
-                                          current_line[active_pane]);
-                    refresh_file_ui(DefaultBox, win_local, win_server,
-                                    local_cwd, server_cwd, local_files,
-                                    local_total, server_files, server_total,
-                                    current_line[0], current_line[1],
-                                    active_pane);
+            case KEY_LEFT:
+            case KEY_RIGHT:
+                if (current_page == UI_PAGE_FILES) {
+                    WINDOW *active_window = ui.active_pane == 0
+                                                ? ui.local_window
+                                                : ui.server_window;
+                    int direction = key == KEY_LEFT ? -1 : 1;
+                    int total = ui.active_pane == 0
+                                    ? ui.local_total
+                                    : *ui.server_total;
+                    int items_per_page = getmaxy(active_window) - 4;
+
+                    navigate_page(&ui.current_line[ui.active_pane], total,
+                                  items_per_page, direction);
+                    refresh_file_ui(&ui);
                 }
                 break;
-            case '\t': //changer de joueur
-                if (current_page == 1) {
-                    if (!has_selected_files(local_files, local_total) &&
-                        !has_selected_files(server_files, server_total)) {
-                        change_active_pane(&active_pane);
-                        refresh_file_ui(DefaultBox, win_local, win_server,
-                                        local_cwd, server_cwd, local_files,
-                                        local_total, server_files, server_total,
-                                        current_line[0], current_line[1],
-                                        active_pane);
-                    }
+
+            case ' ':
+                if (current_page == UI_PAGE_FILES) {
+                    UIFileEntry *files = ui.active_pane == 0
+                                              ? ui.local_files
+                                              : *ui.server_files;
+                    int total = ui.active_pane == 0
+                                    ? ui.local_total
+                                    : *ui.server_total;
+
+                    toggle_file_selection(
+                        files, total, ui.current_line[ui.active_pane]);
+                    refresh_file_ui(&ui);
                 }
                 break;
-            case 'u': //envoyer
-                if (current_page == 1) {
-                    clearok(DefaultBox, TRUE);
-                    send_selected_files(sock, local_files, local_total,
-                                        active_pane, &server_files,
-                                        &server_total, &current_line[1],
-                                        upload_file, refresh_server_files);
-                    refresh_file_ui(DefaultBox, win_local, win_server,
-                                    local_cwd, server_cwd, local_files,
-                                    local_total, server_files, server_total,
-                                    current_line[0], current_line[1],
-                                    active_pane);
+
+            case '\t':
+                if (current_page == UI_PAGE_FILES &&
+                    !has_selected_files(ui.local_files, ui.local_total) &&
+                    !has_selected_files(*ui.server_files, *ui.server_total)) {
+                    change_active_pane(&ui.active_pane);
+                    refresh_file_ui(&ui);
                 }
                 break;
-            case 'z': //envoyer compressé
+
+            case 'u':
+                if (current_page == UI_PAGE_FILES) {
+                    upload_selected_files(&ui, UI_UPLOAD_RAW);
+                }
                 break;
-            case 'd': //telecharger
-                if (current_page == 1) {
+
+            case 'z':
+                if (current_page == UI_PAGE_FILES) {
+                    upload_selected_files(&ui, UI_UPLOAD_COMPRESSED);
+                }
+                break;
+
+            case 'd':
+                if (current_page == UI_PAGE_FILES) {
                     download_selected_file();
                 }
                 break;
-            
-            case ERR: //petite animation pour montrer que le programme est vivant
-                wattron(DefaultBox, COLOR_PAIR(8 + frame % 6) | A_BOLD); // (8 + frame % 6) \in [8, 13]
-                wborder(DefaultBox, ACS_VLINE, ACS_VLINE, ACS_HLINE, ACS_HLINE,ACS_ULCORNER, ACS_URCORNER, ACS_LLCORNER, ACS_LRCORNER);
-                mvwprintw(DefaultBox, 0,getmaxx(DefaultBox)/2-25/2,"UTBM A2026  |  TOKENS 0%d",token);
-                wattroff(DefaultBox, COLOR_PAIR(8 + frame % 6) | A_BOLD);
-                move(getmaxy(DefaultBox)/2+1,getmaxx(DefaultBox)/2-25/2+17+char_typed);
-                wrefresh(DefaultBox);
-                frame++;
 
-
+            case ERR:
+                if (current_page == UI_PAGE_LOGIN) {
+                    draw_login_animation(ui.default_window, &screen_size,
+                                         frame++, token_count, char_typed);
+                    draw_log_window(&ui);
+                }
                 break;
-            case '\b': //supprimer
-                switch (current_page){
-                    case 0:
-                        char_typed--;
-                    case 1:
 
-                }                
+            case '\b':
+                if (current_page == UI_PAGE_LOGIN) {
+                    --char_typed;
+                }
                 break;
+
             default:
-                switch (current_page){
-                    case 0:
-                        char_typed++;
-                        break;
-                    case 1:
-
+                if (current_page == UI_PAGE_LOGIN) {
+                    ++char_typed;
                 }
                 break;
         }
     }
-    finish(0);               /* we are done */
 
+    finish(0);
 }
 
 static void finish(int sig)
 {
+    (void)sig;
     endwin();
-
-    /* do your non-curses wrapup here */
-
-    exit(0);
+    exit(EXIT_SUCCESS);
 }

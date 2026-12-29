@@ -4,6 +4,7 @@
 bin/
 
 # Temporaire : sert aux tests sans avoir besoin de tout supprimer à chaque fois
+log
 tests/
 _*
 .*

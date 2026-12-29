@@ -16,52 +16,24 @@
 #define ESPACE_REFUSER      1
 #define ESPACE_ENCODER      2   /* "mon fichier" devient "mon%20fichier" */
 
-/* ================= CHOIX À FAIRE ================= */
-
-/* >>> CHOIX À FAIRE 1 : taille d'un bloc en octets (piste du sujet : 4096).
- * Client et serveur DOIVENT utiliser la même valeur.
- * Écris : #define CHUNK_SIZE ...                                          */
-
-
-/* >>> CHOIX À FAIRE 2 : algorithme de compression (ALGO_ZLIB ou ALGO_RLE).
- * Écris : #define COMPRESSION_ALGO ...                                    */
-
-
-/* >>> CHOIX À FAIRE 3 : fichier déjà présent (EXISTANT_ECRASER ou EXISTANT_REFUSER).
- * Écris : #define POLITIQUE_EXISTANT ...                                  */
-
-
-/* >>> CHOIX À FAIRE 4 : fichier vide dans un dossier (VIDE_ENVOYER ou VIDE_IGNORER).
- * Écris : #define POLITIQUE_VIDE ...                                      */
-
-
-/* >>> CHOIX À FAIRE 5 : liens symboliques (LIEN_IGNORER ou LIEN_SUIVRE_FICHIER).
- * Écris : #define POLITIQUE_LIEN ...                                      */
-
-
-/* >>> CHOIX À FAIRE 6 : noms avec espaces (ESPACE_REFUSER ou ESPACE_ENCODER).
- * Écris : #define POLITIQUE_ESPACE ...                                    */
-
-
-/* ================================================= */
-
+/* Réglages communs au client et au serveur. */
 #ifndef CHUNK_SIZE
-#error "CHOIX À FAIRE 1 : CHUNK_SIZE dans include/transfer.h"
+#define CHUNK_SIZE 4096
 #endif
 #ifndef COMPRESSION_ALGO
-#error "CHOIX À FAIRE 2 : COMPRESSION_ALGO dans include/transfer.h"
+#define COMPRESSION_ALGO ALGO_RLE
 #endif
 #ifndef POLITIQUE_EXISTANT
-#error "CHOIX À FAIRE 3 : POLITIQUE_EXISTANT dans include/transfer.h"
+#define POLITIQUE_EXISTANT EXISTANT_REFUSER
 #endif
 #ifndef POLITIQUE_VIDE
-#error "CHOIX À FAIRE 4 : POLITIQUE_VIDE dans include/transfer.h"
+#define POLITIQUE_VIDE VIDE_ENVOYER
 #endif
 #ifndef POLITIQUE_LIEN
-#error "CHOIX À FAIRE 5 : POLITIQUE_LIEN dans include/transfer.h"
+#define POLITIQUE_LIEN LIEN_IGNORER
 #endif
 #ifndef POLITIQUE_ESPACE
-#error "CHOIX À FAIRE 6 : POLITIQUE_ESPACE dans include/transfer.h"
+#define POLITIQUE_ESPACE ESPACE_REFUSER
 #endif
 
 /* Taille maximale d'un bloc une fois compressé (marge pour les deux algos). */
@@ -78,7 +50,7 @@ enum {
     TRANSFER_ERR_EXISTE = -3  /* fichier déjà présent et refusé */
 };
 
-/* --- transfer.c : blocs --- */
+/* --- transfert.c : blocs --- */
 
 /* Envoie le fichier : [taille htonl][données]... puis une taille 0.
  * En cas d'erreur, fermer la connexion (le flux est incomplet). */
@@ -90,7 +62,7 @@ int transfer_send_file(int sock, const char *path, transfer_mode mode);
 int transfer_recv_file(int sock, const char *path, transfer_mode mode,
                        uint64_t expected_size);
 
-/* --- transfer.c : dossiers --- */
+/* --- transfert.c : dossiers --- */
 
 /* Appelé pour chaque élément, un dossier avant son contenu.
  * Retourner 0 pour continuer, autre chose pour arrêter. */
