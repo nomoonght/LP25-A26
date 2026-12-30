@@ -12,6 +12,8 @@
 #include <unistd.h>
 #include "../../include/ui.h"
 #include "transfert.h"
+#include <getopt.h> 
+#include <netdb.h>
 
 
 #define SERVER_PORT 8888
@@ -489,48 +491,119 @@ static int append_transfer_log(const char *path, int64_t file_size,
 	return 0;
 }
 
-int main(void)
+struct client_options {
+	const char *server;
+	const char *port;
+	const char *password;
+	const char *source;
+	char action; /* 'u', 'z', 'd', 'r' ou 0 */
+	int interactive;
+};
+
+static void print_usage(FILE *out, const char *program)
 {
-	
+	fprintf(out, "Usage: %s [-s serveur] [-P port] [-p mdp] [-i]\n"
+		"       [-u | -z | -d | -r] [-f chemin] [elements...]\n"
+		"  -h --help  -s --server  -P --port  -p --password  -f --source\n"
+		"  -u --upload  -z --compress  -d --download  -r --remove\n"
+		"  -i --interactive\n", program);
+}
+
+static int parse_options(int argc, char *argv[], struct client_options *options)
+{
+	static const struct option long_options[] = {
+		{"help", no_argument, NULL, 'h'},
+		{"server", required_argument, NULL, 's'},
+		{"port", required_argument, NULL, 'P'},
+		{"password", required_argument, NULL, 'p'},
+		{"source", required_argument, NULL, 'f'},
+		{"upload", no_argument, NULL, 'u'},
+		{"compress", no_argument, NULL, 'z'},
+		{"download", no_argument, NULL, 'd'},
+		{"remove", no_argument, NULL, 'r'},
+		{"interactive", no_argument, NULL, 'i'},
+		{NULL, 0, NULL, 0}
+	};
+	int option;
+
+	while ((option = getopt_long(argc, argv, "hs:P:p:f:uzdri",
+				     long_options, NULL)) != -1) {
+		switch (option) {
+		case 'h':
+			print_usage(stdout, argv[0]);
+			exit(0);
+		case 's': options->server = optarg; break;
+		case 'P': options->port = optarg; break;
+		case 'p': options->password = optarg; break;
+		case 'f': options->source = optarg; break;
+		case 'i': options->interactive = 1; break;
+		case 'u':
+		case 'z':
+		case 'd':
+		case 'r':
+			if (options->action != 0 && options->action != option) {
+				return -1; /* actions incompatibles */
+			}
+			options->action = (char)option;
+			break;
+		default:
+			return -1;
+		}
+	}
+	if (options->action != 0 && options->source == NULL) {
+		return -1;
+	}
+	if (options->action == 'd' && optind == argc) {
+		return -1; /* rien à télécharger */
+	}
+	return 0;
+}
+
+static int connect_to_server(const char *server, const char *port)
+{
+	struct addrinfo hints = {0};
+	struct addrinfo *list, *item;
+	int sock = -1;
+
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(server, port, &hints, &list) != 0) {
+		return -1;
+	}
+	for (item = list; item != NULL; item = item->ai_next) {
+		sock = socket(item->ai_family, item->ai_socktype, item->ai_protocol);
+		if (sock < 0) {
+			continue;
+		}
+		if (connect(sock, item->ai_addr, item->ai_addrlen) == 0) {
+			break;
+		}
+		close(sock);
+		sock = -1;
+	}
+	freeaddrinfo(list);
+	return sock;
+}
+
+int main(int argc, char *argv[])
+{
 	int sock;
-	struct sockaddr_in server_address;
 	char path[MESSAGE_LEN];
 	char cwd_response[CWD_RESPONSE_SIZE];
 	char server_cwd[CWD_SIZE];
 	UIFileEntry *server_files = NULL;
 	int server_file_count = 0;
+	struct client_options options = {"127.0.0.1", "2121", NULL, NULL, 0, 0};
 
-	sock = socket(AF_INET, SOCK_STREAM, 0);
+	if (parse_options(argc, argv, &options) < 0) {
+		print_usage(stderr, argv[0]);
+		return 1;
+	}
+	sock = connect_to_server(options.server, options.port);
 	if (sock < 0) {
-		perror("Creation du socket impossible");
+		fprintf(stderr, "Connexion au serveur impossible.\n");
 		return 1;
 	}
-
-	memset(&server_address, 0, sizeof(server_address));
-	server_address.sin_family = AF_INET;
-	server_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	server_address.sin_port = htons(SERVER_PORT);
-
-	if (connect(sock, (struct sockaddr *)&server_address,
-		    sizeof(server_address)) < 0) {
-		perror("Connexion au serveur impossible");
-		close(sock);
-		return 1;
-	}
-
-
-
-	//
-	char server_ip[INET_ADDRSTRLEN];
-
-	if (inet_ntop(AF_INET, &server_address.sin_addr,
-            server_ip, sizeof(server_ip)) == NULL) {
-    	perror("inet_ntop");
-    	close(sock);
-    	return 1;
-	}
-
-	unsigned short port = ntohs(server_address.sin_port);
 
 	if (receive_line(sock, cwd_response, sizeof(cwd_response)) < 0) {
 		fprintf(stderr, "Reception du repertoire courant du serveur impossible.\n");
@@ -562,7 +635,7 @@ int main(void)
 	}
 	//IMPLEMENTER GETOPT AVEC --log POUR SET log=1 ou log=0 par défaut !!!!!
 	int log =1;
-	ui_init(server_cwd, server_ip, port, sock, server_files,
+	ui_init(server_cwd, options.server, atoi(options.port), sock, server_files,
 		server_file_count, upload_file, refresh_server_files, log);
 	free_server_files(server_files, (size_t)server_file_count);
 	//
@@ -571,7 +644,7 @@ int main(void)
 
 
 
-	printf("Connecte au serveur sur le port %d.\n", SERVER_PORT);
+	printf("Connecte au serveur sur le port %s.\n", options.port);
 	while (1) {
 		size_t length;
 
