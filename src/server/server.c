@@ -309,6 +309,26 @@ static int parse_options(int argc, char *argv[], struct server_options *options)
 	return (optind == argc && options->password != NULL) ? 0 : -1;
 }
 
+static int authenticate_client(int sock, const char *password)
+{
+	char line[MESSAGE_LEN];
+
+	for (int attempt = 1; attempt <= 3; ++attempt) {
+		if (receive_line(sock, line, sizeof(line)) < 0) {
+			return -1;
+		}
+		if (strncmp(line, "AUTH ", 5) == 0 && strcmp(line + 5, password) == 0) {
+			fprintf(stderr, "Authentification reussie\n");
+			return send_all(sock, "230 OK\n", 7);
+		}
+		fprintf(stderr, "Authentification refusee (%d/3)\n", attempt);
+		if (send_all(sock, "530 Refuse\n", 11) < 0) {
+			return -1;
+		}
+	}
+	return -1;
+}
+
 int main(int argc, char *argv[])
 {
 	int server_socket;
@@ -375,6 +395,12 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 	puts("Client connecte.");
+	
+	if (authenticate_client(client_socket, options.password) < 0) {
+		close(client_socket);
+		close(server_socket);
+		return 1;
+	}
 
 	{
 		char cwd_response[CWD_RESPONSE_SIZE];
