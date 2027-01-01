@@ -16,11 +16,11 @@
 #include <netdb.h>
 #include <termios.h>
 
-#define SERVER_PORT 8888
 #define MESSAGE_LEN 1024
 #define FILE_NAME_LEN 255
 #define CWD_SIZE 4096
 #define CWD_RESPONSE_SIZE (CWD_SIZE + 6)
+
 static int send_all(int sock, const void *buffer, size_t length)
 {
 	const unsigned char *data = buffer;
@@ -359,7 +359,7 @@ static int upload_file(int sock, const char *path, UIUploadMode ui_mode,
 			perror("Ecriture du journal impossible");
 		}
 		fclose(input);
-		return -1;
+		return 0;
 	}
 
 	fclose(input);
