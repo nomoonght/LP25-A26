@@ -10,8 +10,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "transfert.h"
-#include "ftp.h"
+#include "include/transfert.h"
+#include "include/ftp.h"
+#include <getopt.h>
 
 #define SERVER_PORT 8888
 #define MESSAGE_LEN 1024
@@ -312,7 +313,78 @@ static void ftp_module_init_client(ftp_client_t *client, const char *root_dir)
 }
 
 
-int main(void)
+struct server_options {
+	int port;
+	const char *password;
+	const char *root;
+	int multi;
+};
+
+static void print_usage(FILE *out, const char *program)
+{
+	fprintf(out, "Usage: %s -p mdp [-P port] [-r racine] [-m]\n"
+		"  -h --help  -P --port  -p --password  -r --root  -m --multi\n",
+		program);
+}
+
+static int parse_options(int argc, char *argv[], struct server_options *options)
+{
+	static const struct option long_options[] = {
+		{"help", no_argument, NULL, 'h'},
+		{"port", required_argument, NULL, 'P'},
+		{"password", required_argument, NULL, 'p'},
+		{"root", required_argument, NULL, 'r'},
+		{"multi", no_argument, NULL, 'm'},
+		{NULL, 0, NULL, 0}
+	};
+	int option;
+	char *end;
+	long port;
+
+	while ((option = getopt_long(argc, argv, "hP:p:r:m",
+				     long_options, NULL)) != -1) {
+		switch (option) {
+		case 'h':
+			print_usage(stdout, argv[0]);
+			exit(0);
+		case 'P':
+			port = strtol(optarg, &end, 10);
+			if (*end != '\0' || port < 1 || port > 65535) {
+				return -1;
+			}
+			options->port = (int)port;
+			break;
+		case 'p': options->password = optarg; break;
+		case 'r': options->root = optarg; break;
+		case 'm': options->multi = 1; break;
+		default:
+			return -1;
+		}
+	}
+	return (optind == argc && options->password != NULL) ? 0 : -1;
+}
+
+static int authenticate_client(int sock, const char *password)
+{
+	char line[MESSAGE_LEN];
+
+	for (int attempt = 1; attempt <= 3; ++attempt) {
+		if (receive_line(sock, line, sizeof(line)) < 0) {
+			return -1;
+		}
+		if (strncmp(line, "AUTH ", 5) == 0 && strcmp(line + 5, password) == 0) {
+			fprintf(stderr, "Authentification reussie\n");
+			return send_all(sock, "230 OK\n", 7);
+		}
+		fprintf(stderr, "Authentification refusee (%d/3)\n", attempt);
+		if (send_all(sock, "530 Refuse\n", 11) < 0) {
+			return -1;
+		}
+	}
+	return -1;
+}
+
+int main(int argc, char *argv[])
 {
 	int server_socket;
 	int client_socket;
@@ -322,6 +394,17 @@ int main(void)
 	socklen_t client_address_length = sizeof(client_address);
 	char command[MESSAGE_LEN];
 	char server_cwd[CWD_SIZE];
+
+	struct server_options options = {2121, NULL, ".", 0};
+
+	if (parse_options(argc, argv, &options) < 0) {
+		print_usage(stderr, argv[0]);
+		return 1;
+	}
+	if (chdir(options.root) < 0) {
+		perror("Racine inaccessible");
+		return 1;
+	}
 
 	server_socket = socket(AF_INET, SOCK_STREAM, 0);
 	if (server_socket < 0) {
@@ -338,7 +421,7 @@ int main(void)
 	memset(&server_address, 0, sizeof(server_address));
 	server_address.sin_family = AF_INET;
 	server_address.sin_addr.s_addr = htonl(INADDR_ANY);
-	server_address.sin_port = htons(SERVER_PORT);
+	server_address.sin_port = htons(options.port);
 
 	if (bind(server_socket, (struct sockaddr *)&server_address,
 		 sizeof(server_address)) < 0) {
@@ -357,7 +440,7 @@ int main(void)
 		return 1;
 	}
 	printf("cwd : %s\n", server_cwd);
-	printf("Serveur en attente sur le port %d...\n", SERVER_PORT);
+	printf("Serveur en attente sur le port %d...\n", options.port);
 
 	client_socket = accept(server_socket, (struct sockaddr *)&client_address,
 			       &client_address_length);
@@ -367,15 +450,6 @@ int main(void)
 		return 1;
 	}
 	puts("Client connecte.");
-
-	ftp_client_t ftp_client = {0};
-
-	ftp_client.ctrl_fd = client_socket;
-	ftp_client.data_fd = -1;
-	ftp_module_init_client(&ftp_client, server_cwd);
-	ftp_client.state = STATE_CONNECTED;
-	snprintf(ftp_client.root_dir, sizeof(ftp_client.root_dir), "%s", server_cwd);
-	snprintf(ftp_client.cwd, sizeof(ftp_client.cwd), "/");
 
 	{
 		char cwd_response[CWD_RESPONSE_SIZE];

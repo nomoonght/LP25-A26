@@ -14,7 +14,7 @@
 #include "transfert.h"
 #include <getopt.h> 
 #include <netdb.h>
-
+#include <termios.h>
 
 #define SERVER_PORT 8888
 #define MESSAGE_LEN 1024
@@ -585,6 +585,55 @@ static int connect_to_server(const char *server, const char *port)
 	return sock;
 }
 
+static int authenticate(int sock, const char *password)
+{
+	for (int attempt = 0; attempt < 3; ++attempt) {
+		char typed[256];
+		char line[MESSAGE_LEN];
+		const char *secret = password;
+
+		if (secret == NULL) { /* saisie sans écho */
+			struct termios old, hidden;
+			int is_terminal = tcgetattr(STDIN_FILENO, &old) == 0;
+			char *result;
+
+			if (is_terminal) {
+				hidden = old;
+				hidden.c_lflag &= ~ECHO;
+				tcsetattr(STDIN_FILENO, TCSAFLUSH, &hidden);
+			}
+			printf("Mot de passe : ");
+			fflush(stdout);
+			result = fgets(typed, sizeof(typed), stdin);
+			if (is_terminal) {
+				tcsetattr(STDIN_FILENO, TCSAFLUSH, &old);
+			}
+			putchar('\n');
+			if (result == NULL) {
+				return -1;
+			}
+			typed[strcspn(typed, "\n")] = '\0';
+			secret = typed;
+		}
+
+		int length = snprintf(line, sizeof(line), "AUTH %s\n", secret);
+
+		if (length < 0 || (size_t)length >= sizeof(line) ||
+		    send_all(sock, line, (size_t)length) < 0 ||
+		    receive_line(sock, line, sizeof(line)) < 0) {
+			return -1;
+		}
+		if (strncmp(line, "230 ", 4) == 0) {
+			return 0;
+		}
+		fprintf(stderr, "Serveur: %s\n", line);
+		if (password != NULL) {
+			break; /* inutile de renvoyer le même */
+		}
+	}
+	return -1;
+}
+
 int main(int argc, char *argv[])
 {
 	int sock;
@@ -602,6 +651,11 @@ int main(int argc, char *argv[])
 	sock = connect_to_server(options.server, options.port);
 	if (sock < 0) {
 		fprintf(stderr, "Connexion au serveur impossible.\n");
+		return 1;
+	}
+
+	if (authenticate(sock, options.password) < 0) {
+		close(sock);
 		return 1;
 	}
 
