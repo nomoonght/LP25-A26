@@ -10,8 +10,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "include/transfert.h"
-#include "include/ftp.h"
+#include "../../include/transfert.h"
+#include "../../include/ftp.h"
 #include <getopt.h>
 
 #define SERVER_PORT 8888
