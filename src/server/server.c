@@ -10,7 +10,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "transfert.h"
+#include "include/transfert.h"
+#include "include/ftp.h"
 #include <getopt.h>
 
 #define SERVER_PORT 8888
@@ -258,6 +259,60 @@ static int receive_file(int sock, const char *file_name, transfer_mode mode,
 	return 0;
 }
 
+//Network
+int net_listen(const char *ip, int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, ip, &addr.sin_addr);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) return -1;
+    if (listen(fd, 64) < 0) return -1;
+    return fd;
+}
+//
+
+//Module
+static void reply(ftp_client_t *client, const char *msg) {
+    send_all(client->ctrl_fd, msg, strlen(msg));
+}
+
+void ftp_module_on_connect(ftp_client_t *client) {
+    client->state = STATE_CONNECTED;
+    client->data_fd = -1;
+    strcpy(client->cwd, "/");
+}
+
+int ftp_module_handle_line(ftp_client_t *client, const char *line) {
+    if (strncmp(line, "USER ", 5) == 0) {
+        client->state = STATE_USER_OK;
+        reply(client, "331 User ok, need password\r\n");
+    } else if (strncmp(line, "PASS ", 5) == 0 && client->state == STATE_USER_OK) {
+        client->state = STATE_AUTHENTICATED;
+        reply(client, "230 Login successful\r\n");
+    } else if (strcmp(line, "QUIT") == 0) {
+        reply(client, "221 Goodbye\r\n");
+        return 1; // Demande de fermeture au Network
+    } else {
+        reply(client, "500 Command not understood\r\n");
+    }
+    return 0;
+}
+//
+
+static void ftp_module_init_client(ftp_client_t *client, const char *root_dir)
+{
+    client->state = STATE_CONNECTED;
+    client->data_fd = -1;
+    snprintf(client->root_dir, sizeof(client->root_dir), "%s", root_dir);
+    strcpy(client->cwd, "/");
+}
+
+
 struct server_options {
 	int port;
 	const char *password;
@@ -395,12 +450,6 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 	puts("Client connecte.");
-	
-	if (authenticate_client(client_socket, options.password) < 0) {
-		close(client_socket);
-		close(server_socket);
-		return 1;
-	}
 
 	{
 		char cwd_response[CWD_RESPONSE_SIZE];
@@ -422,24 +471,47 @@ int main(int argc, char *argv[])
 		transfer_mode mode;
 		uint64_t file_size;
 		char file_name[FILE_NAME_LEN + 1];
+		size_t cmd_len = strlen(command);
+
+		if (cmd_len > 0 && command[cmd_len - 1] == '\r') {
+			command[cmd_len - 1] = '\0';
+		}
+
+		if (strncmp(command, "USER ", 5) == 0 ||
+		    strncmp(command, "PASS ", 5) == 0) {
+			ftp_module_handle_line(&ftp_client, command);
+			continue;
+		}
 
 		if (strcmp(command, "QUIT") == 0) {
-			const char goodbye[] = "221 Goodbye\n";
-
-			send_all(client_socket, goodbye, sizeof(goodbye) - 1);
+			ftp_module_handle_line(&ftp_client, command);
 			break;
 		}
+		
 		if (strcmp(command, "LIST") == 0) {
+			if (ftp_client.state != STATE_AUTHENTICATED) {
+				const char not_logged[] = "530 Not logged in\r\n";
+
+				if (send_all(client_socket, not_logged,
+					     sizeof(not_logged) - 1) < 0) {
+					break;
+				}
+				continue;
+			}
 			if (send_directory_listing(client_socket, server_cwd) < 0) {
 				break;
 			}
 			continue;
 		}
 		if (parse_put_command(command, &mode, &file_size, file_name) < 0) {
-			const char error_response[] = "500 Commande invalide\n";
+			ftp_module_handle_line(&ftp_client, command);
+			continue;
+		}
+		if (ftp_client.state != STATE_AUTHENTICATED) {
+			const char not_logged[] = "530 Not logged in\r\n";
 
-			if (send_all(client_socket, error_response,
-				     sizeof(error_response) - 1) < 0) {
+			if (send_all(client_socket, not_logged,
+				     sizeof(not_logged) - 1) < 0) {
 				break;
 			}
 			continue;
