@@ -19,6 +19,20 @@ Grâce au makefile, la commande `make` génère deux exécutables :
 La compilation du client nécessite la bibliothèque ncurses (sous Debian/Ubuntu :
 `sudo apt install libncurses-dev`).
 
+Depuis la racine du projet, les commandes GCC directes sont :
+```sh
+gcc src/main_exemple.c src/client/* src/ui/new_ui.c src/features/* -lncursesw -o client
+gcc src/server/* src/features/* -o server
+```
+
+## Lancement (ajout)
+```text
+./bin/serveur -p <mot_de_passe> [-P port][-r racine]
+./bin/client
+```
+Le port par défaut est 8888. L'option `-p` est obligatoire. L'option `-m` est acceptée mais pas encore implémentée : les clients sont servis l'un après l'autre. Le mot de passe circule en clair sur le réseau.
+
+
 ## Envoi de fichier (avancement actuel)
 
 Le client se connecte au serveur sur `127.0.0.1:8888`. À la connexion, le
