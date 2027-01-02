@@ -1,7 +1,10 @@
 #ifndef UI_H
 #define UI_H
 
+#include <netinet/in.h>
 #include <stdint.h>
+
+#define UI_PASSWORD_SIZE 33
 
 #define UI_SYMBOL_ENTER "\u21B2"
 #define UI_SYMBOL_UP "\u2191"
@@ -32,9 +35,21 @@ typedef int (*UIUploadFile)(int sock, const char *path, UIUploadMode mode,
 typedef int (*UIRefreshServerFiles)(int sock, UIFileEntry **files,
                                     int *file_count);
 
-void ui_init(const char *server_cwd, const char *server_ip, int server_port,
-             int sock, UIFileEntry *server_files, int server_total,
-             UIUploadFile upload_file,
-             UIRefreshServerFiles refresh_server_files, int log);
+typedef struct UIConfig UIConfig;
+struct UIConfig {
+    char ip[INET_ADDRSTRLEN];
+    int port;
+    int log;
+    int (*connect_server)(UIConfig *cfg);
+    UIUploadFile upload_file;
+    UIRefreshServerFiles refresh_server_files;
+    char password[UI_PASSWORD_SIZE];
+    int sock;
+    const char *server_cwd;
+    UIFileEntry *server_files;
+    int server_total;
+};
+
+void ui_init(UIConfig *cfg);
 
 #endif
