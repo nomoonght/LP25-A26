@@ -1,12 +1,12 @@
 #define _XOPEN_SOURCE 700 
-#include "transfert.h"
+#include "../../include/transfert.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include<dirent.h>
+#include <dirent.h>
 #include <errno.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -82,6 +82,8 @@ int transfer_send_file(int sock, const char *path, transfer_mode mode){
     int ret = TRANSFER_OK;
     int fd = open(path, O_RDONLY);
     if(fd < 0){
+        //Le serveur attend des blocs : on coupe pour ne pas bloquer.
+        shutdown(sock, SHUT_RDWR);
         return TRANSFER_ERR_LOCAL;
     }
     for(;;){
@@ -116,6 +118,10 @@ int transfer_send_file(int sock, const char *path, transfer_mode mode){
         }
     }
     close(fd);
+    if(ret != TRANSFER_OK){
+        //Flux incomplet : la connexion n'est plus utilisable.
+        shutdown(sock, SHUT_RDWR);
+    }
     return ret;
 }
 
