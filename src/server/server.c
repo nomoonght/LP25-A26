@@ -13,17 +13,12 @@
 #include "../../include/transfert.h"
 #include "../../include/ftp.h"
 #include <getopt.h>
-#include <signal.h>
-#include <stdarg.h>
-#include <time.h>
 
+#define SERVER_PORT 8888
 #define MESSAGE_LEN 1024
 #define FILE_NAME_LEN 255
 #define CWD_SIZE 4096
 #define CWD_RESPONSE_SIZE (CWD_SIZE + 6)
-
-static void log_event(const char *format, ...);
-
 static int send_all(int sock, const void *buffer, size_t length)
 {
 	const unsigned char *data = buffer;
@@ -93,8 +88,9 @@ static int send_directory_listing(int sock, const char *directory_path)
 	if (total < 0) {
 		const char error_response[] = "550 Liste distante impossible\n";
 
-		log_event("LIST refuse : %s", strerror(errno));
-		return send_all(sock, error_response, sizeof(error_response) - 1);
+		perror("Lecture du repertoire distant impossible");
+		send_all(sock, error_response, sizeof(error_response) - 1);
+		return -1;
 	}
 
 	for (int i = 0; i < total; ++i) {
@@ -113,7 +109,7 @@ static int send_directory_listing(int sock, const char *directory_path)
 	response_length = snprintf(response, sizeof(response), "LIST %d\n", total);
 	if (response_length < 0 || (size_t)response_length >= sizeof(response) ||
 	    send_all(sock, response, (size_t)response_length) < 0) {
-		log_event("Erreur : envoi du nombre d'elements");
+		perror("Envoi du nombre d'elements distant impossible");
 		for (int i = 0; i < total; ++i) {
 			free(entries[i]);
 		}
@@ -152,9 +148,9 @@ static int send_directory_listing(int sock, const char *directory_path)
 		if (send_all(sock, &type, sizeof(type)) < 0 ||
 		    send_all(sock, network_size, sizeof(network_size)) < 0 ||
 		    send_all(sock, &network_name_length,
-			     sizeof(network_name_length)) < 0 ||
+			    sizeof(network_name_length)) < 0 ||
 		    send_all(sock, entries[i]->d_name, name_length) < 0) {
-			log_event("Erreur : envoi d'une entree");
+			perror("Envoi d'une entree distante impossible");
 			for (int j = 0; j < total; ++j) {
 				free(entries[j]);
 			}
@@ -212,7 +208,7 @@ static int parse_put_command(const char *line, transfer_mode *mode,
 		return -1;
 	}
 	if (transfer_path_decode(encoded_name, file_name,
-				 FILE_NAME_LEN + 1) < 0 ||
+				FILE_NAME_LEN + 1) < 0 ||
 	    !valid_file_name(file_name)) {
 		return -1;
 	}
@@ -237,92 +233,86 @@ static int receive_file(int sock, const char *file_name, transfer_mode mode,
 	const char complete_response[] = "226 Transfer complete\n";
 	const char exists_response[] = "550 Fichier existant\n";
 	const char local_error_response[] = "550 Ecriture du fichier impossible\n";
-	const char denied_response[] = "550 Acces refuse\n";
 
-	/* Creer un fichier exige le droit d'ecriture dans le dossier. */
-	if (access(".", W_OK | X_OK) < 0) {
-		log_event("PUT refuse : %s", strerror(errno));
-		return send_all(sock, denied_response, sizeof(denied_response) - 1);
-	}
 	if (send_all(sock, ready_response, sizeof(ready_response) - 1) < 0) {
-		log_event("Erreur : envoi de la confirmation");
+		perror("Envoi de la confirmation impossible");
 		return -1;
 	}
 
 	int result = transfer_recv_file(sock, file_name, mode, file_size);
 	if (result == TRANSFER_ERR_NET) {
-		log_event("Erreur : reception du transfert");
+		fprintf(stderr, "Erreur de reception du transfert.\n");
 		return -1;
 	}
 	if (result == TRANSFER_ERR_EXISTE) {
-		log_event("Fichier deja existant : %s", file_name);
 		return send_all(sock, exists_response, sizeof(exists_response) - 1);
 	}
 	if (result != TRANSFER_OK) {
-		log_event("Erreur : ecriture de %s", file_name);
 		return send_all(sock, local_error_response,
 				sizeof(local_error_response) - 1);
 	}
 	if (send_all(sock, complete_response, sizeof(complete_response) - 1) < 0) {
-		log_event("Erreur : envoi du resultat");
+		perror("Envoi du resultat impossible");
 		return -1;
 	}
-	log_event("Fichier recu : %s (%" PRIu64 " octets)", file_name, file_size);
+	printf("Fichier recu: %s (%" PRIu64 " octets)\n", file_name, file_size);
 	return 0;
 }
 
+
+
 //Network
-int net_listen(const char *ip, int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+//int net_listen(const char *ip, int port) {
+//    int fd = socket(AF_INET, SOCK_STREAM, 0);
+//    int opt = 1;
+//    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    inet_pton(AF_INET, ip, &addr.sin_addr);
+//    struct sockaddr_in addr = {0};
+//    addr.sin_family = AF_INET;
+//    addr.sin_port = htons((uint16_t)port);
+//    inet_pton(AF_INET, ip, &addr.sin_addr);
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) return -1;
-    if (listen(fd, 64) < 0) return -1;
-    return fd;
-}
+//    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) return -1;
+//    if (listen(fd, 64) < 0) return -1;
+//    return fd;
+//}
 //
 
 //Module
-static void reply(ftp_client_t *client, const char *msg) {
-    send_all(client->ctrl_fd, msg, strlen(msg));
-}
+//static void reply(ftp_client_t *client, const char *msg) {
+//    send_all(client->ctrl_fd, msg, strlen(msg));
+//}
 
-void ftp_module_on_connect(ftp_client_t *client) {
-    client->state = STATE_CONNECTED;
-    client->data_fd = -1;
-    strcpy(client->cwd, "/");
-}
+//void ftp_module_on_connect(ftp_client_t *client) {
+//    client->state = STATE_CONNECTED;
+//    client->data_fd = -1;
+//    strcpy(client->cwd, "/");
+//}
 
-int ftp_module_handle_line(ftp_client_t *client, const char *line) {
-    if (strncmp(line, "USER ", 5) == 0) {
-        client->state = STATE_USER_OK;
-        reply(client, "331 User ok, need password\r\n");
-    } else if (strncmp(line, "PASS ", 5) == 0 && client->state == STATE_USER_OK) {
-        client->state = STATE_AUTHENTICATED;
-        reply(client, "230 Login successful\r\n");
-    } else if (strcmp(line, "QUIT") == 0) {
-        reply(client, "221 Goodbye\r\n");
-        return 1; // Demande de fermeture au Network
-    } else {
-        reply(client, "500 Command not understood\r\n");
-    }
-    return 0;
-}
+//int ftp_module_handle_line(ftp_client_t *client, const char *line) {
+//    if (strncmp(line, "USER ", 5) == 0) {
+//        client->state = STATE_USER_OK;
+//        reply(client, "331 User ok, need password\r\n");
+//    } else if (strncmp(line, "PASS ", 5) == 0 && client->state == STATE_USER_OK) {
+//        client->state = STATE_AUTHENTICATED;
+//        reply(client, "230 Login successful\r\n");
+//    } else if (strcmp(line, "QUIT") == 0) {
+//        reply(client, "221 Goodbye\r\n");
+//       return 1; // Demande de fermeture au Network
+//    } else {
+//        reply(client, "500 Command not understood\r\n");
+//    }
+//    return 0;
+//}
 //
 
-static void ftp_module_init_client(ftp_client_t *client, const char *root_dir)
-{
-    client->state = STATE_CONNECTED;
-    client->data_fd = -1;
-    snprintf(client->root_dir, sizeof(client->root_dir), "%s", root_dir);
-    strcpy(client->cwd, "/");
-}
+//static void ftp_module_init_client(ftp_client_t *client, const char *root_dir)
+//{
+//    client->state = STATE_CONNECTED;
+//    client->data_fd = -1;
+//    snprintf(client->root_dir, sizeof(client->root_dir), "%s", root_dir);
+//    strcpy(client->cwd, "/");
+//}
 
 
 struct server_options {
@@ -385,103 +375,15 @@ static int authenticate_client(int sock, const char *password)
 			return -1;
 		}
 		if (strncmp(line, "AUTH ", 5) == 0 && strcmp(line + 5, password) == 0) {
-			log_event("Authentification reussie");
+			fprintf(stderr, "Authentification reussie\n");
 			return send_all(sock, "230 OK\n", 7);
 		}
-		log_event("Authentification refusee (%d/3)", attempt);
+		fprintf(stderr, "Authentification refusee (%d/3)\n", attempt);
 		if (send_all(sock, "530 Refuse\n", 11) < 0) {
 			return -1;
 		}
 	}
 	return -1;
-}
-
-static volatile sig_atomic_t stop_requested = 0;
-static volatile sig_atomic_t listen_fd = -1;
-static volatile sig_atomic_t client_fd = -1;
-
-/* shutdown debloque accept() et recv(), meme pendant un transfert. */
-static void handle_sigint(int signal_number)
-{
-	int saved_errno = errno;
-
-	(void)signal_number;
-	stop_requested = 1;
-	if (client_fd >= 0) {
-		shutdown(client_fd, SHUT_RDWR);
-	}
-	if (listen_fd >= 0) {
-		shutdown(listen_fd, SHUT_RDWR);
-	}
-	errno = saved_errno;
-}
-
-static void log_event(const char *format, ...)
-{
-	char date[20] = "";
-	time_t now = time(NULL);
-	struct tm local;
-	va_list args;
-
-	if (localtime_r(&now, &local) != NULL) {
-		strftime(date, sizeof(date), "%d/%m/%Y %H:%M:%S", &local);
-	}
-	fprintf(stderr, "[%s] ", date);
-	va_start(args, format);
-	vfprintf(stderr, format, args);
-	va_end(args);
-	fputc('\n', stderr);
-}
-
-static void serve_client(int sock, const char *password, const char *cwd)
-{
-	char command[MESSAGE_LEN];
-	char cwd_response[CWD_RESPONSE_SIZE];
-	int length;
-
-	if (authenticate_client(sock, password) < 0) {
-		log_event("Client non authentifie");
-		return;
-	}
-	length = snprintf(cwd_response, sizeof(cwd_response), "CWD %s\n", cwd);
-	if (length < 0 || (size_t)length >= sizeof(cwd_response) ||
-	    send_all(sock, cwd_response, (size_t)length) < 0) {
-		log_event("Erreur : envoi du repertoire courant");
-		return;
-	}
-
-	while (receive_line(sock, command, sizeof(command)) == 0) {
-		transfer_mode mode;
-		uint64_t file_size;
-		char file_name[FILE_NAME_LEN + 1];
-
-		/* Ne jamais ecrire un mot de passe dans le journal. */
-		log_event("Commande : %s",
-			  strncmp(command, "AUTH ", 5) == 0 ? "AUTH ****" : command);
-
-		if (strcmp(command, "QUIT") == 0) {
-			send_all(sock, "221 Goodbye\n", 12);
-			return;
-		}
-		if (strcmp(command, "LIST") == 0) {
-			if (send_directory_listing(sock, cwd) < 0) {
-				log_event("Erreur : LIST");
-				return;
-			}
-			continue;
-		}
-		if (parse_put_command(command, &mode, &file_size, file_name) < 0) {
-			log_event("Erreur : commande invalide");
-			if (send_all(sock, "500 Commande invalide\n", 22) < 0) {
-				return;
-			}
-			continue;
-		}
-		if (receive_file(sock, file_name, mode, file_size) < 0) {
-			log_event("Erreur : transfert interrompu");
-			return;
-		}
-	}
 }
 
 int main(int argc, char *argv[])
@@ -491,10 +393,11 @@ int main(int argc, char *argv[])
 	int reuse_address = 1;
 	struct sockaddr_in server_address;
 	struct sockaddr_in client_address;
-	socklen_t client_address_length = sizeof(client_address);
+	socklen_t client_address_length; //= sizeof(client_address);
+	char command[MESSAGE_LEN];
 	char server_cwd[CWD_SIZE];
 
-	struct server_options options = {2121, NULL, ".", 0};
+	struct server_options options = {SERVER_PORT, NULL, ".", 0};
 
 	if (parse_options(argc, argv, &options) < 0) {
 		print_usage(stderr, argv[0]);
@@ -538,49 +441,77 @@ int main(int argc, char *argv[])
 		close(server_socket);
 		return 1;
 	}
-	log_event("Racine : %s", server_cwd);
-	log_event("Serveur en attente sur le port %d", options.port);
+	printf("cwd : %s\n", server_cwd);
+	printf("Serveur en attente sur le port %d...\n", options.port);
 
-	struct sigaction action = {0};
-
-	action.sa_handler = handle_sigint;
-	sigemptyset(&action.sa_mask);
-	listen_fd = server_socket;
-	if (sigaction(SIGINT, &action, NULL) < 0) {
-		perror("sigaction");
-		close(server_socket);
-		return 1;
-	}
-
-	while (!stop_requested) {
-		char ip[INET_ADDRSTRLEN] = "?";
-
+/* Les clients sont servis l'un apres l'autre. */
+	for (;;) {
 		client_address_length = sizeof(client_address);
-		client_socket = accept(server_socket,
-				       (struct sockaddr *)&client_address,
+		client_socket = accept(server_socket, (struct sockaddr *)&client_address,
 				       &client_address_length);
 		if (client_socket < 0) {
 			if (errno == EINTR) {
 				continue;
 			}
-			if (!stop_requested) {
-				perror("accept impossible");
-			}
-			break;
+			perror("accept impossible");
+			close(server_socket);
+			return 1;
 		}
-		client_fd = client_socket;
-		inet_ntop(AF_INET, &client_address.sin_addr, ip, sizeof(ip));
-		log_event("Connexion de %s", ip);
-		if (!stop_requested) {
-			serve_client(client_socket, options.password, server_cwd);
-		}
-		client_fd = -1;
-		close(client_socket);
-		log_event("Deconnexion de %s", ip);
-	}
+		puts("Client connecte.");
 
-	listen_fd = -1;
-	close(server_socket);
-	log_event("Serveur arrete");
-	return 0;
+		/* Le mot de passe est verifie avant d'envoyer quoi que ce soit. */
+		if (authenticate_client(client_socket, options.password) < 0) {
+			close(client_socket);
+			continue;
+		}
+
+		{
+			char cwd_response[CWD_RESPONSE_SIZE];
+			int response_length = snprintf(cwd_response, sizeof(cwd_response),
+						       "CWD %s\n", server_cwd);
+
+			if (response_length < 0 ||
+			    (size_t)response_length >= sizeof(cwd_response) ||
+			    send_all(client_socket, cwd_response,
+				     (size_t)response_length) < 0) {
+				perror("Envoi du repertoire courant impossible");
+				close(client_socket);
+				continue;
+			}
+		}
+
+		while (receive_line(client_socket, command, sizeof(command)) == 0) {
+			transfer_mode mode;
+			uint64_t file_size;
+			char file_name[FILE_NAME_LEN + 1];
+			size_t cmd_len = strlen(command);
+
+			if (cmd_len > 0 && command[cmd_len - 1] == '\r') {
+				command[cmd_len - 1] = '\0';
+			}
+
+			if (strcmp(command, "QUIT") == 0) {
+				break;
+			}
+
+			if (strcmp(command, "LIST") == 0) {
+				if (send_directory_listing(client_socket, server_cwd) < 0) {
+					break;
+				}
+				continue;
+			}
+			if (parse_put_command(command, &mode, &file_size, file_name) < 0) {
+				if (send_all(client_socket, "500 Commande inconnue\n", 22) < 0) {
+					break;
+				}
+				continue;
+			}
+			if (receive_file(client_socket, file_name, mode, file_size) < 0) {
+				break;
+			}
+		}
+
+		close(client_socket);
+		puts("Client deconnecte.");
+	}
 }
