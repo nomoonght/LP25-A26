@@ -11,6 +11,7 @@ qui ne sont pas fixées par le sujet.
   sont des éléments décoratifs.
 - Les fenêtres des panneaux occupent les deux tiers supérieurs du terminal.
   La zone inférieure reste disponible pour les commandes et leur aide.
+- (ajout) Le mot de passe est saisi sur l'écran d'acceuil et masué par des `*`. La connexion n'a lieu qu'après validation avec Entrée.  
 - L'animation d'accueil change de couleur toutes les secondes.
 
 ## Présentation des éléments
