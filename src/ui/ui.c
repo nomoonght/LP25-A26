@@ -473,7 +473,7 @@ static void draw_login_screen(WINDOW *window, const char *local_cwd,
     mvwprintw(window, center_y, center_x - 25 / 2 + 1, "SOURCE        : ");
     print_path(window, center_y, center_x - 25 / 2 + 17, local_cwd);
     mvwprintw(window, center_y + 1, center_x - 25 / 2 + 1,
-              "MOT DE PASSE  : (pas fonctionel encore)");
+              "MOT DE PASSE  : ");
     wattroff(window, COLOR_PAIR(UI_COLOR_CYAN) | A_BOLD);
 
     wattron(window, COLOR_PAIR(UI_COLOR_GREEN) | A_BOLD);
@@ -731,10 +731,7 @@ static void draw_login_animation(WINDOW *window, const BoxSize *screen_size,
     wrefresh(window);
 }
 
-void ui_init(const char *server_cwd, const char *server_ip, int server_port,
-             int sock, UIFileEntry *server_files, int server_total,
-             UIUploadFile upload_file,
-             UIRefreshServerFiles refresh_server_files, int log)
+void ui_init(UIConfig *cfg)
 {
     BoxSize screen_size;
     UIState ui = {0};
@@ -743,11 +740,13 @@ void ui_init(const char *server_cwd, const char *server_ip, int server_port,
     int running = 1;
     int frame = 0;
     const int token_count = 3;
-    int char_typed = 0;
+    int password_length = (int)strnlen(cfg->password, sizeof(cfg->password));
 
     /* Initialisation de ncurses et création des fenêtres. */
     setlocale(LC_ALL, "");
     screen_size = initialize_terminal();
+    /* Le mot de passe ne doit pas s'afficher en clair. */
+    noecho();
     ui.default_window = stdscr;
     ui.local_window = newwin(screen_size.lines * 2 / 3,
                              screen_size.columns / 2 - 1, 0, 0);
@@ -773,13 +772,11 @@ void ui_init(const char *server_cwd, const char *server_ip, int server_port,
     }
 
     ui.local_cwd = local_cwd;
-    ui.server_cwd = server_cwd;
-    ui.server_files = &server_files;
-    ui.server_total = &server_total;
-    ui.sock = sock;
-    ui.upload_file = upload_file;
-    ui.refresh_server_files = refresh_server_files;
-
+    /* La liste distante reste dans la structure de main : il la voit a jour. */
+    ui.server_files = &cfg->server_files;
+    ui.server_total = &cfg->server_total;
+    ui.upload_file = cfg->upload_file;
+    ui.refresh_server_files = cfg->refresh_server_files;
     if (!has_colors()) {
         fprintf(stderr, "Erreur : Votre terminal ne supporte pas les couleurs.\n");
         endwin();
@@ -788,7 +785,7 @@ void ui_init(const char *server_cwd, const char *server_ip, int server_port,
     start_color();
     initialize_colors();
 
-    if (log == 1) {
+    if (cfg->log == 1) {
         ui.log_win = newwin(3, screen_size.columns, screen_size.lines-3, 0);
         if (ui.log_win == NULL) {
             fprintf(stderr, "Création de la fenêtre de log impossible.\n");
@@ -800,8 +797,12 @@ void ui_init(const char *server_cwd, const char *server_ip, int server_port,
     }
 
     /* Affichage de l'écran d'accueil avant l'ouverture des panneaux. */
-    draw_login_screen(ui.default_window, local_cwd, server_ip, server_port);
+    draw_login_screen(ui.default_window, local_cwd, cfg->ip, cfg->port);
     draw_log_window(&ui);
+    for (int i = 0; i < password_length; ++i) {
+        mvwaddch(ui.default_window, screen_size.lines / 2 + 1,
+                 screen_size.columns / 2 - 25 / 2 + 17 + i, '*');
+    }
     wmove(ui.default_window, screen_size.lines / 2 + 1,
           screen_size.columns / 2 - 25 / 2 + 17);
     wtimeout(ui.default_window, LOGIN_ANIMATION_TIMEOUT);
@@ -809,6 +810,32 @@ void ui_init(const char *server_cwd, const char *server_ip, int server_port,
     /* Boucle d'événements : les callbacks délèguent les opérations au client. */
     while (running) {
         int key = wgetch(ui.default_window);
+
+        /* Saisie du mot de passe, avant le switch pour que 'u', 'z', 'd'
+         * et l'espace puissent aussi en faire partie. */
+        if (current_page == UI_PAGE_LOGIN) {
+            int row = screen_size.lines / 2 + 1;
+            int column = screen_size.columns / 2 - 25 / 2 + 17;
+
+            if (key >= 32 && key < 127) {
+                if (password_length < UI_PASSWORD_SIZE - 1) {
+                    cfg->password[password_length] = (char)key;
+                    mvwaddch(ui.default_window, row,
+                             column + password_length, '*');
+                    cfg->password[++password_length] = '\0';
+                }
+                continue;
+            }
+            if (key == KEY_BACKSPACE || key == '\b' || key == 127) {
+                if (password_length > 0) {
+                    cfg->password[--password_length] = '\0';
+                    mvwaddch(ui.default_window, row,
+                             column + password_length, ' ');
+                    wmove(ui.default_window, row, column + password_length);
+                }
+                continue;
+            }
+        }
 
         switch (key) {
             case ('x' & 0x1f):
@@ -819,9 +846,24 @@ void ui_init(const char *server_cwd, const char *server_ip, int server_port,
             case '\r':
             case KEY_ENTER:
                 if (current_page == UI_PAGE_LOGIN) {
+                    /* main se connecte avec cfg et remplit sock, server_cwd
+                     * et la liste distante. En cas d'echec on reste ici. */
+                    if (cfg->connect_server != NULL &&
+                        cfg->connect_server(cfg) < 0) {
+                        beep();
+                        mvwhline(ui.default_window, screen_size.lines / 2 + 1,
+                                 screen_size.columns / 2 - 25 / 2 + 17, ' ',
+                                 password_length);
+                        wmove(ui.default_window, screen_size.lines / 2 + 1,
+                              screen_size.columns / 2 - 25 / 2 + 17);
+                        password_length = 0;
+                        cfg->password[0] = '\0';
+                        break;
+                    }
+                    ui.sock = cfg->sock;
+                    ui.server_cwd = cfg->server_cwd;
                     current_page = UI_PAGE_FILES;
                     curs_set(0);
-                    noecho();
                     wtimeout(ui.default_window, -1);
                     werase(ui.default_window);
                     refresh_file_ui(&ui);
@@ -905,20 +947,8 @@ void ui_init(const char *server_cwd, const char *server_ip, int server_port,
             case ERR:
                 if (current_page == UI_PAGE_LOGIN) {
                     draw_login_animation(ui.default_window, &screen_size,
-                                         frame++, token_count, char_typed);
+                                         frame++, token_count, password_length);
                     draw_log_window(&ui);
-                }
-                break;
-
-            case '\b':
-                if (current_page == UI_PAGE_LOGIN) {
-                    --char_typed;
-                }
-                break;
-
-            default:
-                if (current_page == UI_PAGE_LOGIN) {
-                    ++char_typed;
                 }
                 break;
         }
