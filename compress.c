@@ -1,4 +1,9 @@
-#include "transfer.h"
+#include "../../include/transfert.h"
+
+//Sans ces macros, le préprocessur les vaudrait toutes 0.
+#if !defined(COMPRESSION_ALGO) || !defined(ALGO_ZLIB) || !defined(ALGO_RLE)
+#error "COMPRESSION_ALGO, ALGO_ZLLIB et ALGO_RLE doivent être définis"
+#endif
 
 #if COMPRESSION_ALGO == ALGO_ZLIB
 #include <zlib.h>
@@ -23,6 +28,9 @@ long decompress_block(const unsigned char *in, size_t n, unsigned char *out, siz
 }
 
 #elif COMPRESSION_ALGO == ALGO_RLE
+
+//Au pire, RLE double la taille d'un bloc.
+_Static_assert(BLOC_MAX >= 2 *CHUNK_SIZE, "BLOC_MAX trop petit pour le RLE");
 
 /* Compresse les suites de mêmes octets au format [longueur][octet]. */
 long compress_block(const unsigned char *in, size_t n, unsigned char *out, size_t cap){
